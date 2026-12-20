@@ -1,0 +1,30 @@
+{
+    "version": "0.1.0",
+    "description": "Lightweight, low-memory, pure-local full-text document search engine (Rust + native Win32 GUI)",
+    "homepage": "https://github.com/honix9/docsift",
+    "license": "MIT OR Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/honix9/docsift/releases/download/v0.1.0/DocSift-0.1.0-windows-x64-full-pdfium.zip",
+            "hash": "f436222336be3318a58f6a1486bf7b54e6431e3bca45d9ce39a8f55aecca4c9d"
+        }
+    },
+    "bin": [
+        "docsift.exe",
+        "docsift-gui.exe"
+    ],
+    "shortcuts": [
+        [
+            "docsift-gui.exe",
+            "DocSift"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/honix9/docsift/releases/download/v$version/DocSift-$version-windows-x64-full-pdfium.zip"
+            }
+        }
+    }
+}

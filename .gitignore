@@ -1,0 +1,27 @@
+# Rust build outputs & packaged release binaries (upload dist/ to GitHub Releases instead)
+/target/
+/dist/
+
+# Internal planning docs, early prototype scripts & scratch
+/reference/
+AGENT_PROMPT.md
+SPEC.md
+ACCEPTANCE.md
+TASKS.md
+/tools/
+
+# Local index databases, WAL files, and auth tokens
+*.db
+*.db-wal
+*.db-shm
+*.token
+
+# Python reference artifacts
+__pycache__/
+*.py[cod]
+.venv/
+
+# Temporary / personal test data
+/tmp/
+/.tmp/
+/testdata-local/

@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: DocSift.DocSift
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: DocSift Open Source
+PublisherUrl: https://github.com/honix9/docsift
+PackageName: DocSift
+PackageUrl: https://github.com/honix9/docsift
+License: MIT OR Apache-2.0
+ShortDescription: Lightweight, low-memory, pure-local full-text document search engine (Rust + native Win32 GUI)
+Description: >-
+  DocSift indexes and searches Office, WPS, OFD, PDF (including scanned OCR and optional PDFium),
+  ebooks, archives, email, SQLite, Jupyter notebooks, and source code locally with <5 MB resident RAM,
+  zero cloud telemetry, and disk-friendly whitelist roots.
+Tags:
+  - full-text-search
+  - document-search
+  - desktop-search
+  - rust
+  - offline
+  - mcp
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    Scope: user
+    InstallerUrl: https://github.com/honix9/docsift/releases/download/v0.1.0/DocSift-Setup-0.1.0-x64-Full.exe
+    InstallerSha256: 2F493CA37A8AC08E99B6A09992CE444D6BC26F66656E323EA2797DA82702F250
+    InstallerSwitches:
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+ManifestType: singleton
+ManifestVersion: 1.6.0

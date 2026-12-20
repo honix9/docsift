@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-release:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: docsift-windows-x64-lite.zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: docsift-linux-x64.tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: docsift-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Package Windows Lite & Full PDFium artifacts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage-lite, stage-full, pdfium-dl | Out-Null
+          Copy-Item target/release/docsift.exe, target/release/docsift-gui.exe, README.md, README_ZH.md, FAQ.md, THIRD_PARTY.md, LICENSE-MIT, LICENSE-APACHE stage-lite/
+          Compress-Archive -Path stage-lite/* -DestinationPath ${{ matrix.artifact }} -Force
+          (Get-FileHash ${{ matrix.artifact }} -Algorithm SHA256).Hash.ToLower() + "  ${{ matrix.artifact }}" | Out-File -Encoding ascii ${{ matrix.artifact }}.sha256
+
+          Invoke-WebRequest -Uri "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz" -OutFile pdfium-dl/pdfium.tgz
+          tar -xzf pdfium-dl/pdfium.tgz -C pdfium-dl
+          Copy-Item stage-lite/* stage-full/
+          Copy-Item pdfium-dl/bin/pdfium.dll stage-full/pdfium.dll
+          Copy-Item pdfium-dl/LICENSE stage-full/PDFIUM-LICENSE.txt
+          Compress-Archive -Path stage-full/* -DestinationPath docsift-windows-x64-full-pdfium.zip -Force
+          (Get-FileHash docsift-windows-x64-full-pdfium.zip -Algorithm SHA256).Hash.ToLower() + "  docsift-windows-x64-full-pdfium.zip" | Out-File -Encoding ascii docsift-windows-x64-full-pdfium.zip.sha256
+
+      - name: Package Unix artifact
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p stage
+          cp target/release/docsift README.md README_ZH.md FAQ.md THIRD_PARTY.md LICENSE-MIT LICENSE-APACHE stage/
+          tar -czf ${{ matrix.artifact }} -C stage .
+          shasum -a 256 ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            ${{ matrix.artifact }}
+            ${{ matrix.artifact }}.sha256
+            docsift-windows-x64-full-pdfium.zip
+            docsift-windows-x64-full-pdfium.zip.sha256
+          if-no-files-found: ignore
