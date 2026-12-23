@@ -146,6 +146,8 @@ fn write_token_file(path: &PathBuf, token: &str) -> Result<(), AppError> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(user) = std::env::var("USERNAME") {
             let grant = format!("{user}:(R,W)");
             let _ = std::process::Command::new("icacls")
@@ -153,6 +155,7 @@ fn write_token_file(path: &PathBuf, token: &str) -> Result<(), AppError> {
                 .args(["/inheritance:r", "/grant:r", &grant])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
     }

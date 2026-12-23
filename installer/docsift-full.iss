@@ -2,7 +2,7 @@
 ; Bundles dynamic pdfium.dll (Apache-2.0) for full CJK/CID PDF text extraction & native page-1 thumbnails.
 
 #define AppName "DocSift"
-#define AppVersion "0.1.0"
+#define AppVersion "0.2.0"
 #define AppPublisher "DocSift Open Source"
 #define AppExeGui "docsift-gui.exe"
 #define AppExeCli "docsift.exe"

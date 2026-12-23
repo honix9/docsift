@@ -122,6 +122,18 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::
     serde_json::from_slice(&payload).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
+/// Builds a `Command` that never flashes a console window when spawned from a Windows GUI process.
+fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Executes a single framed extraction request inside a fresh isolated worker subprocess.
 pub fn run_subprocess_extract(
     worker_exe: &Path,
@@ -135,7 +147,7 @@ pub fn run_subprocess_extract(
         max_bytes,
     };
 
-    let mut child = Command::new(worker_exe)
+    let mut child = background_command(worker_exe)
         .arg("--extract-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -307,7 +319,21 @@ pub fn extract_office(path: &Path, max_bytes: usize) -> ExtractResponse {
         "mobi" | "azw3" | "prc" => return extract_mobi(path, max_bytes),
         "chm" => return extract_chm(path, max_bytes),
         "xls" | "xlsb" => return extract_spreadsheet_calamine(path, max_bytes),
-        "et" if !has_zip_magic(path) => return extract_spreadsheet_calamine(path, max_bytes),
+        "xlsx" | "xlsm" | "ods" => {
+            let cal = extract_spreadsheet_calamine(path, max_bytes);
+            if cal.ok && !cal.text.trim().is_empty() {
+                return cal;
+            }
+        }
+        "et" => {
+            let cal = extract_spreadsheet_calamine(path, max_bytes);
+            if cal.ok && !cal.text.trim().is_empty() {
+                return cal;
+            }
+            if !has_zip_magic(path) {
+                return cal;
+            }
+        }
         "doc" | "wps" if !has_zip_magic(path) => return extract_ole_doc(path, max_bytes),
         "ppt" | "dps" if !has_zip_magic(path) => return extract_ole_ppt(path, max_bytes),
         "msg" => return extract_ole_msg(path, max_bytes),
@@ -379,7 +405,16 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
             target_parts.push(name);
         }
     }
-    target_parts.sort();
+    // Natural sort so slide2.xml precedes slide10.xml and Page_2 precedes Page_10
+    target_parts.sort_by(|a, b| {
+        let num = |s: &str| -> u64 {
+            s.rsplit(|c: char| !c.is_ascii_digit())
+                .find(|seg| !seg.is_empty())
+                .and_then(|d| d.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        num(a).cmp(&num(b)).then_with(|| a.cmp(b))
+    });
 
     if target_parts.is_empty() {
         return err_response(
@@ -389,7 +424,8 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
     }
 
     let mut out = String::new();
-    for part_name in &target_parts {
+    let multi_part = target_parts.len() > 1;
+    for (idx, part_name) in target_parts.iter().enumerate() {
         if out.len() >= max_bytes {
             break;
         }
@@ -417,6 +453,11 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
                 if !part_text.is_empty() {
                     if !out.is_empty() {
                         out.push('\n');
+                    }
+                    if multi_part && matches!(ext, "pptx" | "pptm") {
+                        out.push_str(&format!("--- [幻灯片 {}] ---\n", idx + 1));
+                    } else if multi_part && ext == "ofd" {
+                        out.push_str(&format!("--- [第 {} 页] ---\n", idx + 1));
                     }
                     out.push_str(&part_text);
                 }
@@ -518,14 +559,16 @@ fn extract_spreadsheet_calamine(path: &Path, max_bytes: usize) -> ExtractRespons
         Err(err) => return err_response("parse", format!("corrupted spreadsheet: {err}")),
     };
     let names = wb.sheet_names();
+    let multi_sheet = names.len() > 1;
     let mut out = String::new();
     for sheet in &names {
         if out.len() >= max_bytes {
             break;
         }
         if let Ok(range) = wb.worksheet_range(sheet) {
+            let mut sheet_body = String::new();
             for row in range.rows() {
-                if out.len() >= max_bytes {
+                if out.len() + sheet_body.len() >= max_bytes {
                     break;
                 }
                 let mut line_non_empty = false;
@@ -534,15 +577,24 @@ fn extract_spreadsheet_calamine(path: &Path, max_bytes: usize) -> ExtractRespons
                     let trimmed = s.trim();
                     if !trimmed.is_empty() {
                         if line_non_empty {
-                            out.push(' ');
+                            sheet_body.push_str("  |  ");
                         }
-                        out.push_str(trimmed);
+                        sheet_body.push_str(trimmed);
                         line_non_empty = true;
                     }
                 }
                 if line_non_empty {
+                    sheet_body.push('\n');
+                }
+            }
+            if !sheet_body.is_empty() {
+                if !out.is_empty() {
                     out.push('\n');
                 }
+                if multi_sheet || !sheet.trim().is_empty() {
+                    out.push_str(&format!("--- [工作表: {}] ---\n", sheet.trim()));
+                }
+                out.push_str(&sheet_body);
             }
         }
     }
@@ -1081,7 +1133,7 @@ fn extract_mobi(path: &Path, max_bytes: usize) -> ExtractResponse {
 fn extract_chm(path: &Path, max_bytes: usize) -> ExtractResponse {
     // Prefer external 7z plugin when available because standard CHM archives use LZX compression.
     if let Some((plugin_exe, true)) = find_external_archive_plugin() {
-        if let Ok(list_out) = Command::new(&plugin_exe)
+        if let Ok(list_out) = background_command(&plugin_exe)
             .args(["l", "-slt", "-ba"])
             .arg(path)
             .output()
@@ -1103,7 +1155,7 @@ fn extract_chm(path: &Path, max_bytes: usize) -> ExtractResponse {
                     if out.len() >= max_bytes {
                         break;
                     }
-                    if let Ok(ex) = Command::new(&plugin_exe)
+                    if let Ok(ex) = background_command(&plugin_exe)
                         .args(["x", "-so", "-y"])
                         .arg(path)
                         .arg(&entry)
@@ -1399,9 +1451,16 @@ fn extract_xml_text(xml_bytes: &[u8], ext: &str) -> Result<String, String> {
                     if ext == "ofd" && !out.ends_with('\n') {
                         out.push('\n');
                     }
-                } else if matches!(local, b"p" | b"row" | b"si" | b"br" | b"title")
+                } else if local == b"tc" && matches!(ext, "docx" | "docm") {
+                    if !out.ends_with('\n') && !out.ends_with("  |  ") && !out.is_empty() {
+                        out.push_str("  |  ");
+                    }
+                } else if matches!(local, b"p" | b"tr" | b"row" | b"si" | b"br" | b"title")
                     && !out.ends_with('\n')
                 {
+                    if out.ends_with("  |  ") {
+                        out.truncate(out.len() - "  |  ".len());
+                    }
                     out.push('\n');
                 }
             }
@@ -1838,12 +1897,15 @@ fn extract_rar_via_plugin(path: &Path, max_bytes: usize) -> ExtractResponse {
     };
 
     let list_out = if is_7z {
-        Command::new(&plugin_exe)
+        background_command(&plugin_exe)
             .args(["l", "-slt", "-ba"])
             .arg(path)
             .output()
     } else {
-        Command::new(&plugin_exe).args(["lb"]).arg(path).output()
+        background_command(&plugin_exe)
+            .args(["lb"])
+            .arg(path)
+            .output()
     };
     let Ok(list_out) = list_out else {
         return err_response("parse", "failed to invoke external rar plugin");
@@ -1881,13 +1943,13 @@ fn extract_rar_via_plugin(path: &Path, max_bytes: usize) -> ExtractResponse {
             break;
         }
         let ex_out = if is_7z {
-            Command::new(&plugin_exe)
+            background_command(&plugin_exe)
                 .args(["x", "-so", "-y"])
                 .arg(path)
                 .arg(&inner_name)
                 .output()
         } else {
-            Command::new(&plugin_exe)
+            background_command(&plugin_exe)
                 .args(["p", "-inul"])
                 .arg(path)
                 .arg(&inner_name)

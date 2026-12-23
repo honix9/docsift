@@ -17,7 +17,7 @@ use crate::media::ImageMetadata;
 use crate::power::{query_power_state, HEAVY_FILE_THRESHOLD_BYTES};
 use crate::query::{compile_query, extract_inline_modifiers, QueryError};
 use crate::rerank::{parse_loopback_endpoint, rerank_hits_rrf, SemanticConfig};
-use crate::scanner::{scan_roots, ScanConfig, ScannedFile};
+use crate::scanner::{scan_roots_with_control, ScanConfig, ScannedFile};
 use crate::subproc::{
     current_worker_executable, run_subprocess_extract, ArchiveEntry, DEFAULT_SUBPROC_TIMEOUT,
 };
@@ -54,7 +54,7 @@ PRAGMA synchronous=NORMAL;
 PRAGMA temp_store=MEMORY;
 PRAGMA cache_size=-16000;
 PRAGMA mmap_size=268435456;
-PRAGMA busy_timeout=5000;
+PRAGMA busy_timeout=30000;
 
 CREATE TABLE IF NOT EXISTS meta(
   key TEXT PRIMARY KEY,
@@ -205,6 +205,8 @@ pub struct ScanStats {
 /// Active lane during a two-speed incremental scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ScanPhase {
+    /// Directory discovery walk (fast metadata scan before committing batches).
+    Discovering,
     /// Fast lane: plain text, code, Office/WPS/OFD/ebooks, and standard PDFs.
     FastLane,
     /// Slow lane: image OCR and heavy files (>= 4 MiB).
@@ -479,6 +481,7 @@ pub struct Store {
     max_bytes: usize,
     min_image_bytes: u64,
     fast_hash_enabled: bool,
+    index_all_filenames: bool,
     enabled_formats: EnabledFormats,
     scan_config: ScanConfig,
     tokenizer_mismatch: bool,
@@ -552,6 +555,7 @@ impl Store {
             max_bytes: DEFAULT_MAX_BYTES,
             min_image_bytes: DEFAULT_MIN_IMAGE_BYTES,
             fast_hash_enabled: false,
+            index_all_filenames: true,
             enabled_formats: EnabledFormats::default(),
             scan_config: ScanConfig::default(),
             tokenizer_mismatch,
@@ -605,6 +609,7 @@ impl Store {
             image_ocr: parse_bool("enable_image_ocr", true),
         };
         self.fast_hash_enabled = parse_bool("fast_hash", false);
+        self.index_all_filenames = parse_bool("index_all_filenames", true);
         if let Some(v) = settings
             .get("max_bytes")
             .and_then(|s| s.parse::<usize>().ok())
@@ -633,6 +638,11 @@ impl Store {
     /// Returns the currently active format enablement toggles.
     pub fn enabled_formats(&self) -> &EnabledFormats {
         &self.enabled_formats
+    }
+
+    /// Reports whether non-text/skipped files also get filename + pinyin fallback entries in FTS5.
+    pub fn index_all_filenames(&self) -> bool {
+        self.index_all_filenames
     }
 
     /// Overrides the worker executable path used for isolated Office/PDF/Archive/OCR extraction.
@@ -1043,7 +1053,34 @@ impl Store {
             }
         }
 
-        let scan_out = scan_roots(&roots, &self.scan_config);
+        let discover_cb = |found: usize| {
+            if let Some(cb) = on_progress {
+                let secs = t_start.elapsed().as_secs_f64().max(0.001);
+                cb(ScanProgress {
+                    phase: ScanPhase::Discovering,
+                    done: found,
+                    total: found,
+                    indexed: 0,
+                    updated: 0,
+                    skipped: 0,
+                    rate_fps: found as f64 / secs,
+                });
+            }
+        };
+        let scan_out = scan_roots_with_control(
+            &roots,
+            &self.scan_config,
+            cancel,
+            on_progress.map(|_| &discover_cb as &dyn Fn(usize)),
+        );
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Ok(ScanStats {
+                seen: scan_out.files.len(),
+                errors: scan_out.issues.len(),
+                cancelled: true,
+                ..ScanStats::default()
+            });
+        }
 
         let mut stats = ScanStats {
             seen: scan_out.files.len(),
@@ -1058,13 +1095,25 @@ impl Store {
 
         for file in scan_out.files {
             let path_str = file.path.to_string_lossy().into_owned();
-            alive.insert(path_str.clone());
+            if !alive.insert(path_str.clone()) {
+                continue;
+            }
+
+            let routed = route_extractor(&file.path);
+            let needs_body = routed.is_some_and(|k| self.enabled_formats.allows(k));
+            let is_heavy = needs_body
+                && (matches!(routed, Some(ExtractorKind::Image))
+                    || file.size >= HEAVY_FILE_THRESHOLD_BYTES);
 
             if let Some(prev) = existing.get(&path_str) {
                 let mut unchanged = prev.size == file.size as i64
                     && (prev.mtime - file.mtime).abs() < 1e-6
                     && prev.inode == file.inode as i64;
-                if unchanged && self.fast_hash_enabled && file.size >= FAST_HASH_THRESHOLD_BYTES {
+                if unchanged
+                    && needs_body
+                    && self.fast_hash_enabled
+                    && file.size >= FAST_HASH_THRESHOLD_BYTES
+                {
                     let cur_hash = compute_fast_hash(&file.path);
                     if cur_hash != prev.fast_hash {
                         unchanged = false;
@@ -1073,21 +1122,15 @@ impl Store {
                 if unchanged {
                     continue;
                 }
-                let is_heavy = matches!(route_extractor(&file.path), Some(ExtractorKind::Image))
-                    || file.size >= HEAVY_FILE_THRESHOLD_BYTES;
                 if is_heavy {
                     slow_lane.push((file, path_str, Some(prev.id)));
                 } else {
                     fast_lane.push((file, path_str, Some(prev.id)));
                 }
+            } else if is_heavy {
+                slow_lane.push((file, path_str, None));
             } else {
-                let is_heavy = matches!(route_extractor(&file.path), Some(ExtractorKind::Image))
-                    || file.size >= HEAVY_FILE_THRESHOLD_BYTES;
-                if is_heavy {
-                    slow_lane.push((file, path_str, None));
-                } else {
-                    fast_lane.push((file, path_str, None));
-                }
+                fast_lane.push((file, path_str, None));
             }
         }
 
@@ -1181,6 +1224,9 @@ impl Store {
             if !orphan_archive_ids.is_empty() {
                 stats.removed += self.delete_file_ids(&orphan_archive_ids)?;
             }
+
+            // Synchronize filename-only fallback rows in FTS5 when toggling `index_all_filenames`.
+            self.sync_filename_fallback_rows()?;
 
             // Persist updated NTFS USN checkpoints if clean & complete (no deferred heavy files).
             if stats.deferred_heavy == 0 {
@@ -1630,19 +1676,31 @@ impl Store {
                 ))
             })?;
 
-            let (size, mtime) = self
+            let (size, mtime, status) = self
                 .conn
-                .query_row("SELECT size, mtime FROM files WHERE id = ?1", [id], |row| {
-                    Ok((row.get::<_, i64>(0)?.max(0) as u64, row.get::<_, f64>(1)?))
-                })
-                .unwrap_or((0, 0.0));
+                .query_row(
+                    "SELECT size, mtime, status FROM files WHERE id = ?1",
+                    [id],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?.max(0) as u64,
+                            row.get::<_, f64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .unwrap_or((0, 0.0, STATUS_OK));
 
-            let snippet = read_snippet_on_demand(
-                Path::new(&path),
-                &highlight_terms,
-                self.worker_exe.as_deref(),
-                self.subproc_timeout,
-            );
+            let snippet = if status == STATUS_OK {
+                read_snippet_on_demand(
+                    Path::new(&path),
+                    &highlight_terms,
+                    self.worker_exe.as_deref(),
+                    self.subproc_timeout,
+                )
+            } else {
+                String::new()
+            };
             let media = self.get_media_meta(id).ok().flatten();
             hits.push(SearchHit {
                 id,
@@ -1693,7 +1751,7 @@ impl Store {
             })?;
 
         let eff_limit = limit.clamp(1, 200);
-        let mut clauses: Vec<String> = vec!["f.status = 0".to_string()];
+        let mut clauses: Vec<String> = vec!["1 = 1".to_string()];
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
 
         let has_residual = !residual_query.trim().is_empty();
@@ -1786,7 +1844,7 @@ impl Store {
         };
         let where_sql = clauses.join(" AND ");
         let cand_sql = format!(
-            "SELECT f.id, f.path, f.size, f.mtime {from_sql} WHERE {where_sql} ORDER BY f.mtime DESC LIMIT 5000"
+            "SELECT f.id, f.path, f.size, f.mtime, f.status {from_sql} WHERE {where_sql} ORDER BY f.mtime DESC LIMIT 5000"
         );
 
         let mut stmt = self.conn.prepare(&cand_sql).map_err(|err| {
@@ -1803,6 +1861,7 @@ impl Store {
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?.max(0) as u64,
                     row.get::<_, f64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })
             .map_err(|err| {
@@ -1815,13 +1874,13 @@ impl Store {
 
         let mut matched = Vec::new();
         for r in rows.flatten() {
-            let (id, path, size, mtime) = r;
+            let (id, path, size, mtime, status) = r;
             let fname = Path::new(&path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&path);
             let name_hit = re.is_match(fname);
-            if filter.name_only {
+            if filter.name_only || status != STATUS_OK {
                 if name_hit {
                     matched.push(SearchHit {
                         id,
@@ -1829,7 +1888,11 @@ impl Store {
                         size,
                         mtime,
                         score: -1.0,
-                        snippet: fname.to_string(),
+                        snippet: if filter.name_only {
+                            fname.to_string()
+                        } else {
+                            format!("[文件名匹配] {fname}")
+                        },
                         width: None,
                         height: None,
                         taken_at: None,
@@ -2358,7 +2421,13 @@ impl Store {
             let mut stmt_insert_file = tx
                 .prepare_cached(
                     "INSERT INTO files(path, size, mtime, inode, ext_group, fast_hash, status, error_kind, error_msg, indexed_at) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                     ON CONFLICT(path) DO UPDATE SET \
+                       size = excluded.size, mtime = excluded.mtime, inode = excluded.inode, \
+                       ext_group = excluded.ext_group, fast_hash = excluded.fast_hash, \
+                       status = excluded.status, error_kind = excluded.error_kind, \
+                       error_msg = excluded.error_msg, indexed_at = excluded.indexed_at \
+                     RETURNING id",
                 )
                 .map_err(|err| {
                     AppError::with_source(ErrorKind::Internal, "prepare insert file", err)
@@ -2470,19 +2539,22 @@ impl Store {
                         let entry_name_toks = filename_tokens(Path::new(&entry.virtual_path));
                         let (clean_entry, _) = crate::secrets::redact_secrets(&entry.text);
                         let entry_tokens = fts_tokens(&clean_entry);
-                        stmt_insert_file
-                            .execute(params![
-                                &entry.virtual_path,
-                                entry.text.len() as i64,
-                                item.file.mtime,
-                                item.file.inode as i64,
-                                "archive",
-                                Option::<&str>::None,
-                                STATUS_OK,
-                                Option::<&str>::None,
-                                Option::<&str>::None,
-                                now_unix
-                            ])
+                        let eid: i64 = stmt_insert_file
+                            .query_row(
+                                params![
+                                    &entry.virtual_path,
+                                    entry.text.len() as i64,
+                                    item.file.mtime,
+                                    item.file.inode as i64,
+                                    "archive",
+                                    Option::<&str>::None,
+                                    STATUS_OK,
+                                    Option::<&str>::None,
+                                    Option::<&str>::None,
+                                    now_unix
+                                ],
+                                |r| r.get(0),
+                            )
                             .map_err(|err| {
                                 AppError::with_source(
                                     ErrorKind::Internal,
@@ -2490,7 +2562,13 @@ impl Store {
                                     err,
                                 )
                             })?;
-                        let eid = tx.last_insert_rowid();
+                        stmt_delete_doc.execute([eid]).map_err(|err| {
+                            AppError::with_source(
+                                ErrorKind::Internal,
+                                "delete old archive virtual fts doc",
+                                err,
+                            )
+                        })?;
                         stmt_insert_doc
                             .execute(params![
                                 eid,
@@ -2509,6 +2587,10 @@ impl Store {
                 }
 
                 let insert_parent_doc = tokens_opt.filter(|_| archive_entries.is_empty());
+                let insert_name_fallback = self.index_all_filenames
+                    && insert_parent_doc.is_none()
+                    && archive_entries.is_empty()
+                    && !item.name_tokens.is_empty();
 
                 let fid = match item.existing_id {
                     Some(fid) => {
@@ -2544,31 +2626,49 @@ impl Store {
                             stats.updated += 1;
                         } else if !archive_entries.is_empty() {
                             stats.updated += 1;
-                        } else if status == STATUS_SKIPPED {
-                            stats.skipped += 1;
                         } else {
-                            stats.errors += 1;
+                            if insert_name_fallback {
+                                stmt_insert_doc
+                                    .execute(params![fid, &item.path_str, &item.name_tokens, ""])
+                                    .map_err(|err| {
+                                        AppError::with_source(
+                                            ErrorKind::Internal,
+                                            "insert updated filename-only fts doc",
+                                            err,
+                                        )
+                                    })?;
+                            }
+                            if status == STATUS_SKIPPED {
+                                stats.skipped += 1;
+                            } else {
+                                stats.errors += 1;
+                            }
                         }
                         fid
                     }
                     None => {
-                        stmt_insert_file
-                            .execute(params![
-                                &item.path_str,
-                                item.file.size as i64,
-                                item.file.mtime,
-                                item.file.inode as i64,
-                                item.ext_group,
-                                item.fast_hash.as_deref(),
-                                status,
-                                error_kind,
-                                error_msg,
-                                now_unix
-                            ])
+                        let fid: i64 = stmt_insert_file
+                            .query_row(
+                                params![
+                                    &item.path_str,
+                                    item.file.size as i64,
+                                    item.file.mtime,
+                                    item.file.inode as i64,
+                                    item.ext_group,
+                                    item.fast_hash.as_deref(),
+                                    status,
+                                    error_kind,
+                                    error_msg,
+                                    now_unix
+                                ],
+                                |r| r.get(0),
+                            )
                             .map_err(|err| {
                                 AppError::with_source(ErrorKind::Internal, "insert file row", err)
                             })?;
-                        let fid = tx.last_insert_rowid();
+                        stmt_delete_doc.execute([fid]).map_err(|err| {
+                            AppError::with_source(ErrorKind::Internal, "delete old fts doc", err)
+                        })?;
                         if let Some(tokens) = insert_parent_doc {
                             stmt_insert_doc
                                 .execute(params![fid, &item.path_str, &item.name_tokens, tokens])
@@ -2582,10 +2682,23 @@ impl Store {
                             stats.indexed += 1;
                         } else if !archive_entries.is_empty() {
                             stats.indexed += 1;
-                        } else if status == STATUS_SKIPPED {
-                            stats.skipped += 1;
                         } else {
-                            stats.errors += 1;
+                            if insert_name_fallback {
+                                stmt_insert_doc
+                                    .execute(params![fid, &item.path_str, &item.name_tokens, ""])
+                                    .map_err(|err| {
+                                        AppError::with_source(
+                                            ErrorKind::Internal,
+                                            "insert new filename-only fts doc",
+                                            err,
+                                        )
+                                    })?;
+                            }
+                            if status == STATUS_SKIPPED {
+                                stats.skipped += 1;
+                            } else {
+                                stats.errors += 1;
+                            }
                         }
                         fid
                     }
@@ -2649,6 +2762,84 @@ impl Store {
             AppError::with_source(ErrorKind::Internal, "commit delete transaction", err)
         })?;
         Ok(ids.len())
+    }
+
+    /// Synchronizes filename-only fallback rows in FTS5 (`docs`) for tracked non-fulltext files.
+    pub fn sync_filename_fallback_rows(&mut self) -> Result<usize, AppError> {
+        if !self.index_all_filenames {
+            let removed = self
+                .conn
+                .execute(
+                    "DELETE FROM docs WHERE rowid IN (SELECT id FROM files WHERE status != 0)",
+                    [],
+                )
+                .map_err(|err| {
+                    AppError::with_source(
+                        ErrorKind::Internal,
+                        "clear filename-only fallback docs",
+                        err,
+                    )
+                })?;
+            return Ok(removed);
+        }
+
+        let missing: Vec<(i64, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT f.id, f.path FROM files f \
+                     WHERE f.status != 0 AND f.path NOT LIKE '%!/%' \
+                     AND NOT EXISTS (SELECT 1 FROM docs d WHERE d.rowid = f.id)",
+                )
+                .map_err(|err| {
+                    AppError::with_source(
+                        ErrorKind::Internal,
+                        "query missing filename fallback rows",
+                        err,
+                    )
+                })?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|err| {
+                    AppError::with_source(
+                        ErrorKind::Internal,
+                        "map missing filename fallback rows",
+                        err,
+                    )
+                })?;
+            rows.flatten().collect()
+        };
+
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.transaction().map_err(|err| {
+            AppError::with_source(ErrorKind::Internal, "begin fallback sync tx", err)
+        })?;
+        let mut added = 0usize;
+        {
+            let mut ins = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO docs(rowid, path, name_tokens, tokens) VALUES(?1, ?2, ?3, '')",
+                )
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "prepare fallback insert", err)
+                })?;
+            for (fid, path) in &missing {
+                let nt = filename_tokens(Path::new(path));
+                if !nt.is_empty() {
+                    ins.execute(params![fid, path, &nt]).map_err(|err| {
+                        AppError::with_source(ErrorKind::Internal, "insert fallback doc", err)
+                    })?;
+                    added += 1;
+                }
+            }
+        }
+        tx.commit().map_err(|err| {
+            AppError::with_source(ErrorKind::Internal, "commit fallback sync tx", err)
+        })?;
+        Ok(added)
     }
 }
 
@@ -2801,117 +2992,132 @@ fn prepare_single(
     let routed = route_extractor(&file.path);
     let ext_group = ext_group_label(routed);
     let name_tokens = filename_tokens(&file.path);
-    let fast_hash = if opts.fast_hash_enabled && file.size >= FAST_HASH_THRESHOLD_BYTES {
-        compute_fast_hash(&file.path)
-    } else {
-        None
-    };
+    let is_cloud = crate::scanner::is_cloud_placeholder(&file.path);
+    let needs_body = !is_cloud && routed.is_some_and(|k| opts.enabled_formats.allows(k));
+    let fast_hash =
+        if needs_body && opts.fast_hash_enabled && file.size >= FAST_HASH_THRESHOLD_BYTES {
+            compute_fast_hash(&file.path)
+        } else {
+            None
+        };
 
-    let outcome = match routed {
-        Some(kind) if !opts.enabled_formats.allows(kind) => DocOutcome::Skipped {
+    let outcome = if is_cloud {
+        DocOutcome::Skipped {
             error_kind: ErrorKind::Unsupported.as_str(),
-            error_msg: format!("format category '{ext_group}' disabled by user setting"),
+            error_msg: "cloud placeholder file (filename indexed only)".to_string(),
             image_meta: None,
-        },
-        Some(ExtractorKind::Text) => match extract_text_file(&file.path, opts.max_bytes) {
-            Ok(extracted) => {
-                let (clean, _) = crate::secrets::redact_secrets(&extracted.text);
-                DocOutcome::Indexed {
-                    tokens: fts_tokens(&clean),
-                    archive_entries: Vec::new(),
-                    image_meta: None,
-                }
-            }
-            Err(err) if err.kind == ErrorKind::Unsupported => DocOutcome::Skipped {
-                error_kind: err.kind.as_str(),
-                error_msg: err.message,
-                image_meta: None,
-            },
-            Err(err) => DocOutcome::Failed {
-                error_kind: err.kind.as_str(),
-                error_msg: err.to_string(),
-                image_meta: None,
-            },
-        },
-        Some(
-            kind @ (ExtractorKind::Office
-            | ExtractorKind::Pdf
-            | ExtractorKind::Archive
-            | ExtractorKind::Image),
-        ) => {
-            if kind == ExtractorKind::Image && file.size < opts.min_image_bytes {
-                let meta = crate::media::parse_image_file(&file.path);
-                DocOutcome::Skipped {
-                    error_kind: ErrorKind::Unsupported.as_str(),
-                    error_msg: format!(
-                        "image below minimum OCR threshold ({} < {} bytes)",
-                        file.size, opts.min_image_bytes
-                    ),
-                    image_meta: meta,
-                }
-            } else if let Some(exe) = opts.worker_exe.as_deref() {
-                match run_subprocess_extract(exe, &file.path, opts.max_bytes, opts.subproc_timeout)
-                {
-                    Ok(resp) if resp.ok => {
-                        let (clean, _) = crate::secrets::redact_secrets(&resp.text);
-                        DocOutcome::Indexed {
-                            tokens: fts_tokens(&clean),
-                            archive_entries: resp.meta.entries,
-                            image_meta: resp.meta.image_meta,
-                        }
-                    }
-                    Ok(resp) => {
-                        let image_meta = resp.meta.image_meta;
-                        let err = resp.error.unwrap_or(crate::subproc::ExtractErrorPayload {
-                            kind: "parse".to_string(),
-                            message: "unknown worker error".to_string(),
-                        });
-                        match err.kind.as_str() {
-                            "unsupported" | "no_text" => DocOutcome::Skipped {
-                                error_kind: if err.kind == "no_text" {
-                                    "no_text"
-                                } else {
-                                    "unsupported"
-                                },
-                                error_msg: err.message,
-                                image_meta,
-                            },
-                            "parse" => DocOutcome::Failed {
-                                error_kind: "parse",
-                                error_msg: err.message,
-                                image_meta,
-                            },
-                            "io" => DocOutcome::Failed {
-                                error_kind: "io",
-                                error_msg: err.message,
-                                image_meta,
-                            },
-                            _ => DocOutcome::Failed {
-                                error_kind: "internal",
-                                error_msg: err.message,
-                                image_meta,
-                            },
-                        }
-                    }
-                    Err(err) => DocOutcome::Failed {
-                        error_kind: err.kind.as_str(),
-                        error_msg: err.to_string(),
-                        image_meta: None,
-                    },
-                }
-            } else {
-                DocOutcome::Skipped {
-                    error_kind: ErrorKind::Unsupported.as_str(),
-                    error_msg: "worker executable unavailable".to_string(),
-                    image_meta: None,
-                }
-            }
         }
-        None => DocOutcome::Skipped {
-            error_kind: ErrorKind::Unsupported.as_str(),
-            error_msg: "extension not enabled for text extraction".to_string(),
-            image_meta: None,
-        },
+    } else {
+        match routed {
+            Some(kind) if !opts.enabled_formats.allows(kind) => DocOutcome::Skipped {
+                error_kind: ErrorKind::Unsupported.as_str(),
+                error_msg: format!("format category '{ext_group}' disabled by user setting"),
+                image_meta: None,
+            },
+            Some(ExtractorKind::Text) => match extract_text_file(&file.path, opts.max_bytes) {
+                Ok(extracted) => {
+                    let (clean, _) = crate::secrets::redact_secrets(&extracted.text);
+                    DocOutcome::Indexed {
+                        tokens: fts_tokens(&clean),
+                        archive_entries: Vec::new(),
+                        image_meta: None,
+                    }
+                }
+                Err(err) if err.kind == ErrorKind::Unsupported => DocOutcome::Skipped {
+                    error_kind: err.kind.as_str(),
+                    error_msg: err.message,
+                    image_meta: None,
+                },
+                Err(err) => DocOutcome::Failed {
+                    error_kind: err.kind.as_str(),
+                    error_msg: err.to_string(),
+                    image_meta: None,
+                },
+            },
+            Some(
+                kind @ (ExtractorKind::Office
+                | ExtractorKind::Pdf
+                | ExtractorKind::Archive
+                | ExtractorKind::Image),
+            ) => {
+                if kind == ExtractorKind::Image && file.size < opts.min_image_bytes {
+                    let meta = crate::media::parse_image_file(&file.path);
+                    DocOutcome::Skipped {
+                        error_kind: ErrorKind::Unsupported.as_str(),
+                        error_msg: format!(
+                            "image below minimum OCR threshold ({} < {} bytes)",
+                            file.size, opts.min_image_bytes
+                        ),
+                        image_meta: meta,
+                    }
+                } else if let Some(exe) = opts.worker_exe.as_deref() {
+                    match run_subprocess_extract(
+                        exe,
+                        &file.path,
+                        opts.max_bytes,
+                        opts.subproc_timeout,
+                    ) {
+                        Ok(resp) if resp.ok => {
+                            let (clean, _) = crate::secrets::redact_secrets(&resp.text);
+                            DocOutcome::Indexed {
+                                tokens: fts_tokens(&clean),
+                                archive_entries: resp.meta.entries,
+                                image_meta: resp.meta.image_meta,
+                            }
+                        }
+                        Ok(resp) => {
+                            let image_meta = resp.meta.image_meta;
+                            let err = resp.error.unwrap_or(crate::subproc::ExtractErrorPayload {
+                                kind: "parse".to_string(),
+                                message: "unknown worker error".to_string(),
+                            });
+                            match err.kind.as_str() {
+                                "unsupported" | "no_text" => DocOutcome::Skipped {
+                                    error_kind: if err.kind == "no_text" {
+                                        "no_text"
+                                    } else {
+                                        "unsupported"
+                                    },
+                                    error_msg: err.message,
+                                    image_meta,
+                                },
+                                "parse" => DocOutcome::Failed {
+                                    error_kind: "parse",
+                                    error_msg: err.message,
+                                    image_meta,
+                                },
+                                "io" => DocOutcome::Failed {
+                                    error_kind: "io",
+                                    error_msg: err.message,
+                                    image_meta,
+                                },
+                                _ => DocOutcome::Failed {
+                                    error_kind: "internal",
+                                    error_msg: err.message,
+                                    image_meta,
+                                },
+                            }
+                        }
+                        Err(err) => DocOutcome::Failed {
+                            error_kind: err.kind.as_str(),
+                            error_msg: err.to_string(),
+                            image_meta: None,
+                        },
+                    }
+                } else {
+                    DocOutcome::Skipped {
+                        error_kind: ErrorKind::Unsupported.as_str(),
+                        error_msg: "worker executable unavailable".to_string(),
+                        image_meta: None,
+                    }
+                }
+            }
+            None => DocOutcome::Skipped {
+                error_kind: ErrorKind::Unsupported.as_str(),
+                error_msg: "extension not enabled for text extraction".to_string(),
+                image_meta: None,
+            },
+        }
     };
 
     PreparedDoc {

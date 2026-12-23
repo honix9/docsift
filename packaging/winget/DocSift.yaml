@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: DocSift.DocSift
-PackageVersion: 0.1.0
+PackageVersion: 0.2.0
 PackageLocale: en-US
 Publisher: DocSift Open Source
 PublisherUrl: https://github.com/honix9/docsift
@@ -23,8 +23,8 @@ Installers:
   - Architecture: x64
     InstallerType: inno
     Scope: user
-    InstallerUrl: https://github.com/honix9/docsift/releases/download/v0.1.0/DocSift-Setup-0.1.0-x64-Full.exe
-    InstallerSha256: 2F493CA37A8AC08E99B6A09992CE444D6BC26F66656E323EA2797DA82702F250
+    InstallerUrl: https://github.com/honix9/docsift/releases/download/v0.2.0/DocSift-Setup-0.2.0-x64-Full.exe
+    InstallerSha256: E92E2E9C6771DF60F2E44D73A636703DC6FB589F021D1ABA7B10C3995DDFBAA7
     InstallerSwitches:
       Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
       SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART

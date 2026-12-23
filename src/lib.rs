@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod cli;
+pub mod disks;
 pub mod errkind;
 pub mod extractor;
 pub mod index;

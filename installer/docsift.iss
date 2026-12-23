@@ -2,7 +2,7 @@
 ; Clean per-user/system install with residue-free uninstaller (M6-1).
 
 #define AppName "DocSift"
-#define AppVersion "0.1.0"
+#define AppVersion "0.2.0"
 #define AppPublisher "DocSift Open Source"
 #define AppExeGui "docsift-gui.exe"
 #define AppExeCli "docsift.exe"

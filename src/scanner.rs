@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::errkind::{AppError, ErrorKind};
@@ -17,6 +18,22 @@ pub const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
     "system volume information",
     "windows",
     "winsxs",
+    "recovery",
+    "perflogs",
+    "msocache",
+    "config.msi",
+    "windowsapps",
+    "wpsystem",
+    "wudownloadcache",
+    "$windows.~bt",
+    "$windows.~ws",
+    "$360section",
+    "360sandbox",
+    "360recyclebin",
+    "boot",
+    "wsl",
+    "mydrivers",
+    "inetpub",
     "node_modules",
     ".git",
     ".svn",
@@ -29,6 +46,13 @@ pub const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
     "program files",
     "program files (x86)",
     ".cache",
+    ".cargo",
+    ".rustup",
+    ".gradle",
+    ".m2",
+    ".npm",
+    ".pnpm-store",
+    ".nuget",
     "dist",
     "build",
     "target",
@@ -37,6 +61,17 @@ pub const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
     ".ssh",
     ".gnupg",
     ".aws",
+    "steamlibrary",
+    "steamapps",
+    "epic games",
+    "riot games",
+    "xboxgames",
+    "wegameapps",
+    "crashdumps",
+    "code cache",
+    "gpucache",
+    "shadercache",
+    "msgattach",
 ];
 
 /// Metadata snapshot of a single discovered regular file.
@@ -116,7 +151,12 @@ impl ScanConfig {
     }
 
     /// Reports whether the directory name should be skipped.
+    /// Dot-prefixed directories (e.g. `.git`, `.cache`, `.cargo`, `.gemini`, `.venv`) are skipped
+    /// by default to avoid developer/AI toolchain caches during full-disk indexing.
     pub fn is_dir_excluded(&self, name: &str) -> bool {
+        if name.starts_with('.') && name.len() > 1 {
+            return true;
+        }
         self.exclude_dirs.contains(&name.to_lowercase())
     }
 
@@ -211,14 +251,96 @@ impl LocalIgnoreRules {
     }
 }
 
+/// Reports whether `meta` represents a Windows NTFS reparse point (junction/symlink/mount point)
+/// or a hidden+system OS directory (e.g. `$Recycle.Bin`, `Boot`, `360SANDBOX`).
+#[cfg(windows)]
+pub fn is_windows_special_dir(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let attrs = meta.file_attributes();
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+            == (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
+}
+
+#[cfg(not(windows))]
+pub fn is_windows_special_dir(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Reports whether `path` is a Windows cloud-only placeholder (e.g. OneDrive Files On-Demand)
+/// whose body read would stall indexing by triggering an internet download.
+#[cfg(windows)]
+pub fn is_cloud_placeholder(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    fs::symlink_metadata(path)
+        .map(|m| {
+            let a = m.file_attributes();
+            (a & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+                != 0
+        })
+        .unwrap_or(false)
+}
+
+/// Non-Windows stub for cloud placeholder detection.
+#[cfg(not(windows))]
+pub fn is_cloud_placeholder(_path: &Path) -> bool {
+    false
+}
+
+/// Deduplicates overlapping root paths so a child folder (e.g. `C:\Users\Me\Desktop`) is not
+/// scanned twice when its ancestor drive (`C:\`) is also configured.
+fn deduplicate_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut sorted: Vec<PathBuf> = roots.to_vec();
+    sorted.sort_by_key(|p| p.as_os_str().len());
+    let mut out: Vec<PathBuf> = Vec::with_capacity(sorted.len());
+    for candidate in sorted {
+        let cand_low = candidate.to_string_lossy().to_ascii_lowercase();
+        let covered = out.iter().any(|anc| {
+            let anc_low = anc.to_string_lossy().to_ascii_lowercase();
+            if cand_low == anc_low {
+                return true;
+            }
+            let prefix = if anc_low.ends_with('\\') || anc_low.ends_with('/') {
+                anc_low
+            } else {
+                format!("{anc_low}\\")
+            };
+            cand_low.starts_with(&prefix)
+        });
+        if !covered {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 /// Walks all provided root directories without following symlinks and collects file metadata.
 /// Automatically respects per-directory `.docsiftignore` files when present.
 pub fn scan_roots(roots: &[PathBuf], config: &ScanConfig) -> ScanOutput {
+    scan_roots_with_control(roots, config, None, None)
+}
+
+/// Walks all provided root directories with optional cancellation and discovery progress callbacks.
+pub fn scan_roots_with_control(
+    roots: &[PathBuf],
+    config: &ScanConfig,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<&dyn Fn(usize)>,
+) -> ScanOutput {
     let mut output = ScanOutput::default();
     let empty_rules = Rc::new(LocalIgnoreRules::default());
     let mut stack: Vec<(PathBuf, Rc<LocalIgnoreRules>)> = Vec::new();
+    let deduped = deduplicate_roots(roots);
 
-    for root in roots {
+    for root in &deduped {
         let meta = match fs::symlink_metadata(root) {
             Ok(m) => m,
             Err(err) => {
@@ -247,7 +369,11 @@ pub fn scan_roots(roots: &[PathBuf], config: &ScanConfig) -> ScanOutput {
         }
     }
 
+    let mut next_report = 1_000usize;
     while let Some((dir, parent_rules)) = stack.pop() {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            break;
+        }
         let ignore_file = dir.join(IGNORE_FILE_NAME);
         let rules = if ignore_file.is_file() {
             let mut next = (*parent_rules).clone();
@@ -269,6 +395,9 @@ pub fn scan_roots(roots: &[PathBuf], config: &ScanConfig) -> ScanOutput {
         };
 
         for entry_res in entries {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                break;
+            }
             let entry = match entry_res {
                 Ok(e) => e,
                 Err(err) => {
@@ -312,6 +441,12 @@ pub fn scan_roots(roots: &[PathBuf], config: &ScanConfig) -> ScanOutput {
                         continue;
                     }
                 }
+                if let Ok(meta) = entry.metadata() {
+                    if is_windows_special_dir(&meta) {
+                        output.symlinks_skipped += 1;
+                        continue;
+                    }
+                }
                 stack.push((path, Rc::clone(&rules)));
                 continue;
             }
@@ -331,13 +466,19 @@ pub fn scan_roots(roots: &[PathBuf], config: &ScanConfig) -> ScanOutput {
                     output.excluded += 1;
                     continue;
                 }
-                match fs::symlink_metadata(&path) {
+                match entry.metadata() {
                     Ok(meta) => {
                         if meta.file_type().is_symlink() {
                             output.symlinks_skipped += 1;
                             continue;
                         }
                         output.files.push(build_scanned_file(path, &meta));
+                        if let Some(cb) = on_progress {
+                            if output.files.len() >= next_report {
+                                cb(output.files.len());
+                                next_report = output.files.len() + 1_000;
+                            }
+                        }
                     }
                     Err(err) => {
                         output.issues.push(ScanIssue {

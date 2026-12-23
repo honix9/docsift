@@ -42,11 +42,13 @@ pub struct WatchHandle {
 impl WatchHandle {
     /// Starts watching all configured roots in `store` and spawns the debounced flush worker.
     pub fn start(store: Arc<Mutex<Store>>, config: WatchConfig) -> Result<Self, AppError> {
-        let roots = {
-            let guard = store.lock().map_err(|_| {
+        let (roots, scan_cfg) = {
+            let mut guard = store.lock().map_err(|_| {
                 AppError::new(ErrorKind::Internal, "store mutex poisoned before watch")
             })?;
-            guard.roots()?
+            let roots = guard.roots()?;
+            let cfg = guard.scan_config_mut().clone();
+            (roots, cfg)
         };
 
         let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
@@ -59,15 +61,25 @@ impl WatchHandle {
         .map_err(|err| AppError::with_source(ErrorKind::Io, "create filesystem watcher", err))?;
 
         for root in &roots {
-            watcher
-                .watch(root, RecursiveMode::Recursive)
-                .map_err(|err| {
-                    AppError::with_source(
-                        ErrorKind::Io,
-                        format!("watch root {}", root.display()),
-                        err,
-                    )
-                })?;
+            let targets = crate::disks::expand_safe_watch_targets(root, &scan_cfg);
+            let is_expanded = targets.len() > 1;
+            for (target_path, recursive) in targets {
+                let mode = if recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                if let Err(err) = watcher.watch(&target_path, mode) {
+                    // When watching expanded system-drive folders, skip inaccessible OS folders gracefully.
+                    if !is_expanded {
+                        return Err(AppError::with_source(
+                            ErrorKind::Io,
+                            format!("watch root {}", target_path.display()),
+                            err,
+                        ));
+                    }
+                }
+            }
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -107,11 +119,21 @@ impl WatchHandle {
         self.paused.load(Ordering::Relaxed)
     }
 
-    /// Stops the background watcher thread cleanly.
+    /// Stops the background watcher thread cleanly (blocking until it exits).
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        }
+    }
+
+    /// Signals the background watcher thread to exit without blocking the caller (ideal for UI threads).
+    pub fn stop_async(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.worker.take() {
+            let _ = thread::spawn(move || {
+                let _ = handle.join();
+            });
         }
     }
 }
@@ -122,6 +144,16 @@ impl Drop for WatchHandle {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+fn worker_exe_for_watcher() -> Option<PathBuf> {
+    let exe = crate::subproc::current_worker_executable()?;
+    let sibling = exe.with_file_name("docsift.exe");
+    if sibling.exists() {
+        Some(sibling)
+    } else {
+        Some(exe)
     }
 }
 
@@ -136,6 +168,24 @@ fn watch_loop(
     let mut last_event_at: Option<Instant> = None;
     let mut last_reconcile = Instant::now();
     let poll_slice = Duration::from_millis(50);
+
+    // Open a dedicated SQLite WAL writer connection for on-disk databases so watcher writes
+    // and periodic reconciles NEVER block the GUI/API reader store mutex!
+    let db_path = store
+        .lock()
+        .ok()
+        .map(|g| g.db_path().to_string())
+        .unwrap_or_default();
+    let mut bg_store = if !db_path.is_empty() && db_path != ":memory:" {
+        Store::open(&db_path).ok().map(|mut s| {
+            if let Some(w) = worker_exe_for_watcher() {
+                s.set_worker_exe(w);
+            }
+            s
+        })
+    } else {
+        None
+    };
 
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(poll_slice) {
@@ -161,7 +211,9 @@ fn watch_loop(
         if !pending.is_empty() && debounce_elapsed {
             let batch: Vec<PathBuf> = pending.drain().collect();
             last_event_at = None;
-            if let Ok(mut guard) = store.lock() {
+            if let Some(ref mut s) = bg_store {
+                let _ = apply_changed_paths(s, &batch);
+            } else if let Ok(mut guard) = store.lock() {
                 let _ = apply_changed_paths(&mut guard, &batch);
             }
         }
@@ -169,26 +221,47 @@ fn watch_loop(
         if let Some(interval) = config.reconcile_interval {
             if last_reconcile.elapsed() >= interval {
                 last_reconcile = Instant::now();
-                if let Ok(mut guard) = store.lock() {
-                    let _ = guard.scan_background();
+                if let Some(ref mut s) = bg_store {
+                    let _ = s.scan_with_control(true, Some(&stop), None);
+                } else if let Ok(mut guard) = store.lock() {
+                    let _ = guard.scan_with_control(true, Some(&stop), None);
                 }
             }
         }
     }
 }
 
+fn is_drive_root(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let t = raw.trim().trim_start_matches(r"\\?\");
+    let b = t.as_bytes();
+    (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || (b.len() == 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/'))
+}
+
 /// Applies a deduplicated batch of changed/deleted filesystem paths to `store`.
 pub fn apply_changed_paths(store: &mut Store, paths: &[PathBuf]) -> Result<ScanStats, AppError> {
     let mut total = ScanStats::default();
     let mut need_full_reconcile = false;
+    let has_drive_root = store
+        .roots()
+        .unwrap_or_default()
+        .iter()
+        .any(|r| is_drive_root(r));
 
     for path in paths {
         if is_under_excluded_dir(path, store) {
             continue;
         }
-        // Directory renames/deletes can affect many children; trigger a targeted reconcile.
+        // Directory renames/deletes can affect many children; trigger a targeted reconcile
+        // for small folder roots, but NEVER trigger a full-drive scan from a single dir tick!
         if path.is_dir() {
-            need_full_reconcile = true;
+            if !has_drive_root {
+                need_full_reconcile = true;
+            }
             continue;
         }
         let s = store.upsert_or_remove_path(path)?;
