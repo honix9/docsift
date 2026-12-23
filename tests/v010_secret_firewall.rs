@@ -1,16 +1,16 @@
-//! End-to-end tests for DocSift Secret Firewall:
+//! End-to-end tests for SuoWen Secret Firewall:
 //! - Blocks credential files (`.env`, `id_ed25519`, `*.pem`, `*.key`, `credentials.json`) from indexing.
 //! - Allows non-secret templates (`.env.example`, `id_ed25519.pub`).
 //! - Redacts inline secrets (GitHub PATs, AWS keys, DB passwords, PEM keys) before FTS5 indexing,
-//!   in search snippets, and inside the offline MCP `docsift_read_excerpt` tool.
+//!   in search snippets, and inside the offline MCP `suowen_read_excerpt` tool.
 
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use docsift::index::Store;
-use docsift::mcp::handle_jsonrpc_message;
 use serde_json::json;
+use suowen::index::Store;
+use suowen::mcp::handle_jsonrpc_message;
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -24,7 +24,7 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 
 #[test]
 fn secret_firewall_blocks_credential_files_and_redacts_inline_secrets_and_mcp() {
-    let root = unique_temp_dir("docsift-secret-fw");
+    let root = unique_temp_dir("suowen-secret-fw");
     let docs = root.join("workspace");
     fs::create_dir_all(&docs).unwrap();
 
@@ -96,7 +96,7 @@ fn secret_firewall_blocks_credential_files_and_redacts_inline_secrets_and_mcp() 
             .total,
         1
     );
-    assert!(docsift::secrets::sensitive_path_reason(&docs.join("id_ed25519.pub")).is_none());
+    assert!(suowen::secrets::sensitive_path_reason(&docs.join("id_ed25519.pub")).is_none());
 
     // Inline secrets in deploy-notes.md must NOT be searchable by secret value,
     // while normal text IS searchable and its snippet is redacted.
@@ -119,13 +119,13 @@ fn secret_firewall_blocks_credential_files_and_redacts_inline_secrets_and_mcp() 
     assert!(!snip.contains("AKIAIOSFODNN7EXAMPLE"));
     assert!(!snip.contains("myVerySecretPass"));
 
-    // MCP docsift_read_excerpt must block .env outright.
+    // MCP suowen_read_excerpt must block .env outright.
     let mcp_env_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "docsift_read_excerpt",
+            "name": "suowen_read_excerpt",
             "arguments": { "path": env_file.to_string_lossy() }
         }
     });
@@ -136,13 +136,13 @@ fn secret_firewall_blocks_credential_files_and_redacts_inline_secrets_and_mcp() 
         .unwrap()
         .contains("Secret Firewall"));
 
-    // MCP docsift_read_excerpt on deploy-notes.md must return redacted text.
+    // MCP suowen_read_excerpt on deploy-notes.md must return redacted text.
     let mcp_note_req = json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "docsift_read_excerpt",
+            "name": "suowen_read_excerpt",
             "arguments": { "path": note_file.to_string_lossy() }
         }
     });

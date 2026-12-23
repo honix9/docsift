@@ -1,6 +1,6 @@
-//! End-to-end integration tests for DocSift v0.7.0:
+//! End-to-end integration tests for SuoWen v0.7.0:
 //! - Phrase-level regional Traditional/Simplified normalization (軟體↔软件, 記憶體↔内存, 專案↔项目)
-//! - Per-directory `.docsiftignore` exclusion rules (dir/, *.ext, exact filename)
+//! - Per-directory `.suowenignore` exclusion rules (dir/, *.ext, exact filename)
 //! - Pure-Rust `.mobi` PalmDOC ebook extraction (both uncompressed & PalmDOC LZ77 compressed)
 //! - `.chm` ITSF text extraction
 
@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use docsift::index::Store;
+use suowen::index::Store;
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -16,7 +16,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "docsift-v070-{label}-{}-{nanos}",
+        "suowen-v070-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -47,13 +47,13 @@ fn write_minimal_mobi(path: &Path, compression: u16, payload: &[u8]) {
 }
 
 #[test]
-fn v070_regional_phrases_docsiftignore_and_ebooks_end_to_end() {
+fn v070_regional_phrases_suowenignore_and_ebooks_end_to_end() {
     let root = make_temp_dir("corpus");
     let db_dir = make_temp_dir("db");
 
-    // 1. `.docsiftignore` rules: ignore `drafts/` dir, `*.bak`, and `secret_note.txt`
+    // 1. `.suowenignore` rules: ignore `drafts/` dir, `*.bak`, and `secret_note.txt`
     fs::write(
-        root.join(".docsiftignore"),
+        root.join(".suowenignore"),
         "# comment line\ndrafts/\n*.bak\nsecret_note.txt\n",
     )
     .expect("write ignore");
@@ -102,7 +102,7 @@ fn v070_regional_phrases_docsiftignore_and_ebooks_end_to_end() {
     fs::write(root.join("help.chm"), chm_bytes).expect("write chm");
 
     let mut store = Store::open(db_dir.join("v070.db")).expect("open");
-    store.set_worker_exe(PathBuf::from(env!("CARGO_BIN_EXE_docsift")));
+    store.set_worker_exe(PathBuf::from(env!("CARGO_BIN_EXE_suowen")));
     store.add_root(&root).expect("add root");
     let stats = store.scan().expect("scan");
     assert_eq!(
@@ -110,7 +110,7 @@ fn v070_regional_phrases_docsiftignore_and_ebooks_end_to_end() {
         "expected 4 indexed docs (tw + mobi + azw3 + chm), got {stats:?}"
     );
 
-    // Verify `.docsiftignore` excluded all 3 ignored targets + `.docsiftignore` itself
+    // Verify `.suowenignore` excluded all 3 ignored targets + `.suowenignore` itself
     assert_eq!(
         store
             .search("should_never_be_indexed_draft", 10, 0)

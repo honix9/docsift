@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use docsift::disks::{expand_safe_watch_targets, list_local_drives};
-use docsift::index::Store;
-use docsift::scanner::ScanConfig;
+use suowen::disks::{expand_safe_watch_targets, list_local_drives};
+use suowen::index::Store;
+use suowen::scanner::ScanConfig;
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -14,7 +14,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "docsift-fulldisk-{label}-{}-{nanos}",
+        "suowen-fulldisk-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");

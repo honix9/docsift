@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/docsift-logo-256.png" width="96" alt="DocSift 图标" />
+  <img src="assets/suowen-logo-256.png" width="96" alt="SuoWen 图标" />
 </p>
 
-<h1 align="center">DocSift（文档筛）</h1>
+<h1 align="center">SuoWen（索文）</h1>
 
 <p align="center">
   <strong>轻量、纯本地、护盘友好的文档全文检索工具</strong><br/>
@@ -26,7 +26,7 @@
 
 | 浅色主题 | 深色主题 |
 |---|---|
-| ![DocSift 浅色模式](assets/screenshot-light.png) | ![DocSift 深色模式](assets/screenshot-dark.png) |
+| ![SuoWen 浅色模式](assets/screenshot-light.png) | ![SuoWen 深色模式](assets/screenshot-dark.png) |
 
 ---
 
@@ -34,9 +34,9 @@
 
 - **极低常驻内存与轻巧体积**：纯 Rust 核心 + Windows 原生 Win32 界面（不依赖 Electron / WebView2）。在 Windows 11 x64 实测静置私有内存约 **~3 MB（PrivateBytes）**，工作集约 ~21 MB；安装包约 **4.3 MB（Lite 版）** / **7.0 MB（Full PDFium 版）**。
 - **护盘友好的存储与调度**：
-  - 默认仅索引用户显式添加的白名单目录，并支持目录级 `.docsiftignore` 排除规则；
+  - 默认仅索引用户显式添加的白名单目录，并支持目录级 `.suowenignore` 排除规则；
   - 采用无冗余正文表的 FTS5 设计（不把全量原文二次拷贝进数据库），命中后再按需回读生成预览片段；
-  - 快慢双通道扫描（文本/Office/OFD/电子书/常规 PDF 优先，图片 OCR 与 `>= 4 MiB` 大文件延后），支持笔记本电池省电与 `docsift optimize` 碎片整理。
+  - 快慢双通道扫描（文本/Office/OFD/电子书/常规 PDF 优先，图片 OCR 与 `>= 4 MiB` 大文件延后），支持笔记本电池省电与 `suowen optimize` 碎片整理。
 - **面向中文办公场景的格式覆盖**（二进制解析统一运行在带超时与 Job Object 内存上限的 `--extract-worker` 子进程中）：
   - 办公与国产格式：`.docx` / `.xlsx` / `.pptx` / `.doc` / `.xls` / `.xlsb` / `.ppt` / `.wps` / `.et` / `.dps` / `.odt` / `.ods` / `.odp` / `.rtf` / `.ofd` / `.xmind`
   - PDF 与离线 OCR：Full 版动态加载 Apache-2.0 `pdfium.dll`（支持复杂中文 PDF 与首页缩略图），Lite 版使用纯 Rust `lopdf`；扫描版 PDF 与图片（`.png`/`.jpg`/`.bmp`/`.tif`/`.gif`/`.webp`）调用 Windows 系统自带离线 WinRT OCR
@@ -46,8 +46,8 @@
 - **Secret Firewall（敏感凭证防火墙，保护索引与 MCP 隐私）**：
   - 扫描与 MCP 读取默认拦截 `.env`、`.env.*`（自动放行 `.env.example`/`.sample`/`.template` 模板）、`*.pem`、`*.key`、`*.p12`、`id_rsa`、`id_ed25519`、`credentials.json`、`service-account*.json` 等敏感凭证文件；
   - 在入库分词、搜索片段及 MCP 返回文本前自动脱敏内联私钥、GitHub PAT、AWS Key、API Key、Slack/Google Token 与含密码的数据库连接串。
-- **离线 MCP Server（`docsift mcp`）与纯回环本地服务**：
-  - 通过 stdio JSON-RPC 2.0 向本地 AI 助手暴露 `docsift_search`、`docsift_read_excerpt`、`docsift_recent_files`、`docsift_index_status`、`docsift_issue_files` 五个工具；
+- **离线 MCP Server（`suowen mcp`）与纯回环本地服务**：
+  - 通过 stdio JSON-RPC 2.0 向本地 AI 助手暴露 `suowen_search`、`suowen_read_excerpt`、`suowen_recent_files`、`suowen_index_status`、`suowen_issue_files` 五个工具；
   - 可选本地语义重排严格限定仅允许回环地址（`127.0.0.1` / `localhost` / `[::1]`）。
 
 ---
@@ -83,7 +83,7 @@
 
 1. **运行前先核对 SHA256**（对照 GitHub Release 中的 `SHA256SUMS.txt`）：
    ```powershell
-   Get-FileHash .\DocSift-Setup-0.1.0-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\SuoWen-Setup-0.1.0-x64-Full.exe -Algorithm SHA256
    ```
 2. **确认哈希一致后放行**：在 SmartScreen 弹窗点击 **更多信息** → **仍要运行**。
 3. **更放心的方式**：随时从源码自行编译（零外置构建脚本）：`cargo build --release`。
@@ -92,17 +92,17 @@
 
 ## 可复现的本地基准测试
 
-不靠纸面口号，仓库直接内置 `docsift bench` 子命令，你可以在自己的机器上 10 秒复现：
+不靠纸面口号，仓库直接内置 `suowen bench` 子命令，你可以在自己的机器上 10 秒复现：
 
 ```powershell
 # 自动生成合成语料、首次建库、零变更增量复扫并执行 1,000 次查询
-docsift bench --files 50000
-docsift bench --files 100000
+suowen bench --files 50000
+suowen bench --files 100000
 ```
 
 开发机参考实测（Windows 11 x64，NVMe SSD，Release 构建，合成 UTF-8 文本语料）：
-- `docsift bench --files 50000`：首次写入 **5.55 s**（约 9,009 文件/秒），零变更复扫 **2.33 s**，冷启动 **13.9 ms**，千次查询 **P50 3.69 ms / P95 10.20 ms**。
-- `docsift bench --files 100000`：首次写入 **11.19 s**（约 8,935 文件/秒），零变更复扫 **4.46 s**，冷启动 **18.4 ms**，千次查询 **P50 4.17 ms / P95 13.21 ms**。
+- `suowen bench --files 50000`：首次写入 **5.55 s**（约 9,009 文件/秒），零变更复扫 **2.33 s**，冷启动 **13.9 ms**，千次查询 **P50 3.69 ms / P95 10.20 ms**。
+- `suowen bench --files 100000`：首次写入 **11.19 s**（约 8,935 文件/秒），零变更复扫 **4.46 s**，冷启动 **18.4 ms**，千次查询 **P50 4.17 ms / P95 13.21 ms**。
 
 *说明：真实盘中若含大量扫描 PDF、大体积 Office 与图片 OCR，吞吐会低于纯文本合成语料；快慢双通道会优先让常规文本与办公文档先可检索。*
 
@@ -112,22 +112,22 @@ docsift bench --files 100000
 
 ```powershell
 # 对指定目录建库（白名单护盘模式）
-docsift index --db "%LOCALAPPDATA%\DocSift\index.db" --roots "D:\工作文档" "D:\项目资料"
+suowen index --db "%LOCALAPPDATA%\SuoWen\index.db" --roots "D:\工作文档" "D:\项目资料"
 
 # 组合布尔与内联语法搜索
-docsift search --db "%LOCALAPPDATA%\DocSift\index.db" "ext:pdf,ofd 合同 & 2026"
+suowen search --db "%LOCALAPPDATA%\SuoWen\index.db" "ext:pdf,ofd 合同 & 2026"
 
 # 临时目录零写盘正则直搜（不生成索引库）
-docsift direct "HT-\d{4}" --roots "D:\临时目录" --regex
+suowen direct "HT-\d{4}" --roots "D:\临时目录" --regex
 
 # 一键体检（SQLite quick_check、PDFium/OCR 可用状态、缺失目录排查）
-docsift doctor --db "%LOCALAPPDATA%\DocSift\index.db"
+suowen doctor --db "%LOCALAPPDATA%\SuoWen\index.db"
 
 # 压缩整理 FTS5 索引与 WAL 碎片
-docsift optimize --db "%LOCALAPPDATA%\DocSift\index.db"
+suowen optimize --db "%LOCALAPPDATA%\SuoWen\index.db"
 
 # 作为离线 MCP Server 启动
-docsift mcp --db "%LOCALAPPDATA%\DocSift\index.db"
+suowen mcp --db "%LOCALAPPDATA%\SuoWen\index.db"
 ```
 
 ---
@@ -136,7 +136,7 @@ docsift mcp --db "%LOCALAPPDATA%\DocSift\index.db"
 
 - **中文分词精度**：当前采用中文二元切分（Bigram）+ 简繁词组归一，优点是零词典内存开销、极快，但在极短双字跨词场景偶有冗余命中。`v0.2.0` 计划评估按需懒加载 `jieba-rs`（MIT），在不突破桌面静置 `< 5 MB` 内存红线的前提下进一步提升中文分词精度。
 - **本地持久化向量检索**：当前语义重排依赖本机回环 Ollama / `llama.cpp` 实时计算。`v0.2.0` 计划引入许可干净的 `sqlite-vec`（MIT/Apache-2.0），把向量直接存入同一个 `index.db` 实现持久化混合检索。
-- **跨平台桌面端**：目前原生 GUI（`docsift-gui`）仅支持 Windows（Win32）；Linux / macOS 目前通过 CLI、HTTP API 与 MCP Server 使用。
+- **跨平台桌面端**：目前原生 GUI（`suowen-gui`）仅支持 Windows（Win32）；Linux / macOS 目前通过 CLI、HTTP API 与 MCP Server 使用。
 
 ---
 

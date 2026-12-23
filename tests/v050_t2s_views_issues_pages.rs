@@ -1,4 +1,4 @@
-//! End-to-end integration tests for DocSift v0.5.0:
+//! End-to-end integration tests for SuoWen v0.5.0:
 //! - Traditional/Simplified Chinese bidirectional search & snippet matching
 //! - Multi-page PDF page markers (`--- [第 N 页] ---`)
 //! - Saved search views CRUD + UI layout/theme settings persistence
@@ -8,8 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use docsift::index::Store;
 use lopdf::{dictionary, Document, Object, Stream};
+use suowen::index::Store;
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -17,7 +17,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "docsift-v050-{label}-{}-{nanos}",
+        "suowen-v050-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -97,7 +97,7 @@ fn v050_t2s_bidirectional_multipage_pdf_saved_views_prefs_and_issues() {
     fs::write(root.join("unknown.bin"), b"\x00\x01\x02\x03").expect("write bin");
 
     let mut store = Store::open(db_dir.join("v050.db")).expect("open");
-    store.set_worker_exe(PathBuf::from(env!("CARGO_BIN_EXE_docsift")));
+    store.set_worker_exe(PathBuf::from(env!("CARGO_BIN_EXE_suowen")));
     store.add_root(&root).expect("add root");
     let stats = store.scan().expect("scan");
     assert_eq!(stats.indexed, 3);

@@ -1,9 +1,9 @@
-//! End-to-end integration tests for DocSift v0.4.0 capabilities absorbed from leading OSS search tools:
+//! End-to-end integration tests for SuoWen v0.4.0 capabilities absorbed from leading OSS search tools:
 //! - Chinese Pinyin full-spelling & initials filename recall (`dowse`)
 //! - Inline search modifiers (`ext:`, `path:`, `name:`, `size:`, `mtime:`, `/regex/`) (`Everything`/`dnGrep`)
 //! - Regex search across indexed documents & zero-write `direct --regex` (`dnGrep`/`ripgrep-all`)
 //! - Jupyter Notebook (`.ipynb`) and SQLite (`.sqlite`) extraction (`dowse`/`ripgrep-all`)
-//! - Offline stdio MCP server (`docsift mcp`) (`dowse`/`search-everything`)
+//! - Offline stdio MCP server (`suowen mcp`) (`dowse`/`search-everything`)
 
 use std::fs;
 use std::io::Write;
@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use docsift::index::{SearchFilter, Store};
 use serde_json::{json, Value};
+use suowen::index::{SearchFilter, Store};
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -20,7 +20,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "docsift-v040-{label}-{}-{nanos}",
+        "suowen-v040-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -73,7 +73,7 @@ fn v040_pinyin_inline_operators_regex_ipynb_sqlite_and_mcp_end_to_end() {
     }
 
     let db_path = db_dir.join("v040.db");
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_docsift"));
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_suowen"));
     let mut store = Store::open(&db_path).expect("open store");
     store.set_worker_exe(exe.clone());
     store.add_root(&root).expect("add root");
@@ -143,7 +143,7 @@ fn v040_pinyin_inline_operators_regex_ipynb_sqlite_and_mcp_end_to_end() {
 
     drop(store);
 
-    // E. Zero-write streaming `docsift direct --regex`
+    // E. Zero-write streaming `suowen direct --regex`
     let direct_out = Command::new(&exe)
         .args([
             "direct",
@@ -161,23 +161,23 @@ fn v040_pinyin_inline_operators_regex_ipynb_sqlite_and_mcp_end_to_end() {
         "expected phone match in direct --regex output: {direct_stdout}"
     );
 
-    // F. Real subprocess `docsift mcp --db <path>` stdio JSON-RPC 2.0 session
+    // F. Real subprocess `suowen mcp --db <path>` stdio JSON-RPC 2.0 session
     let mut child = Command::new(&exe)
         .args(["mcp", "--db", db_path.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn docsift mcp");
+        .expect("spawn suowen mcp");
     {
         let stdin = child.stdin.as_mut().expect("stdin");
         let msgs = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"docsift_search","arguments":{"query":"ORD-2026-555"}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"docsift_read_excerpt","arguments":{"path":cn_doc.to_string_lossy(),"max_chars":200}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"docsift_index_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"suowen_search","arguments":{"query":"ORD-2026-555"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"suowen_read_excerpt","arguments":{"path":cn_doc.to_string_lossy(),"max_chars":200}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"suowen_index_status","arguments":{}}}),
         ];
         for m in msgs {
             writeln!(stdin, "{m}").expect("write mcp msg");
@@ -195,7 +195,7 @@ fn v040_pinyin_inline_operators_regex_ipynb_sqlite_and_mcp_end_to_end() {
         .map(|l| serde_json::from_str(l).expect("valid mcp json"))
         .collect();
     assert_eq!(mcp_lines.len(), 5);
-    assert_eq!(mcp_lines[0]["result"]["serverInfo"]["name"], "docsift");
+    assert_eq!(mcp_lines[0]["result"]["serverInfo"]["name"], "suowen");
     assert!(mcp_lines[2]["result"]["content"][0]["text"]
         .as_str()
         .unwrap()

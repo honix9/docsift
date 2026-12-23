@@ -1,4 +1,4 @@
-//! Embeds the multi-resolution DocSift Windows icon (`assets/docsift.ico`) into Windows binaries
+//! Embeds the multi-resolution SuoWen Windows icon (`assets/suowen.ico`) into Windows binaries
 //! using the Windows SDK `rc.exe` with zero third-party build dependencies.
 
 use std::env;
@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/docsift.rc");
-    println!("cargo:rerun-if-changed=assets/docsift.ico");
-    println!("cargo:rerun-if-changed=assets/docsift.manifest");
+    println!("cargo:rerun-if-changed=assets/suowen.rc");
+    println!("cargo:rerun-if-changed=assets/suowen.ico");
+    println!("cargo:rerun-if-changed=assets/suowen.manifest");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let rc_file = manifest_dir.join("assets").join("docsift.rc");
+    let rc_file = manifest_dir.join("assets").join("suowen.rc");
     if !rc_file.is_file() {
         return;
     }
@@ -25,7 +25,7 @@ fn main() {
     };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
-    let res_file = out_dir.join("docsift.res");
+    let res_file = out_dir.join("suowen.res");
 
     let status = Command::new(&rc_exe)
         .arg("/nologo")

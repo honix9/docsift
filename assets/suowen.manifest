@@ -3,10 +3,10 @@
   <assemblyIdentity
     version="1.0.0.0"
     processorArchitecture="*"
-    name="DocSift.Desktop"
+    name="SuoWen.Desktop"
     type="win32"
   />
-  <description>DocSift - Lightweight Local Full-Text Search</description>
+  <description>SuoWen - Lightweight Local Full-Text Search</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

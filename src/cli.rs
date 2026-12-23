@@ -1,4 +1,4 @@
-//! Command-line dispatcher for `docsift`.
+//! Command-line dispatcher for `suowen`.
 
 use std::fs;
 use std::io::Write;
@@ -18,9 +18,9 @@ use crate::watcher::{WatchConfig, WatchHandle};
 /// Returns the top-level CLI usage text listing available subcommands.
 pub const fn usage_text() -> &'static str {
     concat!(
-        "docsift - lightweight, low-memory local full-text search engine\n\n",
+        "suowen - lightweight, low-memory local full-text search engine\n\n",
         "Usage:\n",
-        "  docsift <command> [flags]\n\n",
+        "  suowen <command> [flags]\n\n",
         "Commands:\n",
         "  scan     Walk roots and report discovered files (supports --dry-run)\n",
         "  index    Scan configured roots and update the local search index\n",
@@ -36,7 +36,7 @@ pub const fn usage_text() -> &'static str {
         "  mcp      Start the offline MCP (Model Context Protocol) JSON-RPC server over stdio\n\n",
         "Flags:\n",
         "  -h, --help      Show this help message\n",
-        "  -V, --version   Show DocSift version\n",
+        "  -V, --version   Show SuoWen version\n",
     )
 }
 
@@ -53,7 +53,7 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
             0
         }
         "-V" | "--version" | "version" => {
-            let _ = writeln!(stdout, "DocSift {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(stdout, "SuoWen {}", env!("CARGO_PKG_VERSION"));
             0
         }
         "--extract-worker" => crate::subproc::run_worker_stdio(),
@@ -457,7 +457,7 @@ fn run_config<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
     if args.is_empty() {
         let _ = writeln!(
             stderr,
-            "usage: docsift config <export|import> --db <path> [--file <json>]"
+            "usage: suowen config <export|import> --db <path> [--file <json>]"
         );
         return 2;
     }
@@ -867,9 +867,9 @@ fn run_mcp<S: AsRef<str>>(args: &[S], stderr: &mut impl Write) -> i32 {
     }
     let resolved_db = db_path.unwrap_or_else(|| {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            PathBuf::from(local).join("DocSift").join("index.db")
+            PathBuf::from(local).join("SuoWen").join("index.db")
         } else {
-            PathBuf::from("docsift.db")
+            PathBuf::from("suowen.db")
         }
     });
     crate::mcp::run_mcp_process(&resolved_db)
@@ -906,7 +906,7 @@ fn run_bench<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_root =
-        std::env::temp_dir().join(format!("docsift-bench-{}-{nanos}", std::process::id()));
+        std::env::temp_dir().join(format!("suowen-bench-{}-{nanos}", std::process::id()));
     let corpus_dir = tmp_root.join("corpus");
     if let Err(err) = fs::create_dir_all(&corpus_dir) {
         let _ = writeln!(stderr, "failed to create bench dir: {err}");
@@ -1149,10 +1149,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "docsift-cli-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("suowen-cli-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }

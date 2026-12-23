@@ -3228,7 +3228,7 @@ mod tests {
             .expect("clock")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "docsift-index-{label}-{}-{nanos}",
+            "suowen-index-{label}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create temp dir");

@@ -1,4 +1,4 @@
-//! Lightweight, low-memory native desktop GUI for DocSift (Win32 on Windows).
+//! Lightweight, low-memory native desktop GUI for SuoWen (Win32 on Windows).
 //!
 //! Aesthetic architecture: "Archival Vellum & Prussian Ink" (Light) /
 //! "Darkroom Loupe & Cobalt Blueprint" (Dark) — seamless split-pane workbench
@@ -16,13 +16,13 @@ mod theme;
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("docsift-gui native Win32 frontend is currently implemented for Windows; use `docsift serve` + HTTP API on other platforms.");
+    eprintln!("suowen-gui native Win32 frontend is currently implemented for Windows; use `suowen serve` + HTTP API on other platforms.");
 }
 
 #[cfg(windows)]
 fn main() {
     if let Err(msg) = win_gui::run_app() {
-        eprintln!("docsift-gui error: {msg}");
+        eprintln!("suowen-gui error: {msg}");
     }
 }
 
@@ -40,17 +40,17 @@ mod win_gui {
     use std::thread;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    use docsift::api::ApiServer;
-    use docsift::disks::{list_local_drives, LocalDrive};
-    use docsift::extractor::{extract_text_file, route_extractor, ExtractorKind};
-    use docsift::index::{SavedView, ScanPhase, SearchFilter, SearchHit, SortOrder, Store};
-    use docsift::power::query_power_state;
-    use docsift::query::{compile_query, extract_inline_modifiers};
-    use docsift::subproc::{
+    use regex::RegexBuilder;
+    use suowen::api::ApiServer;
+    use suowen::disks::{list_local_drives, LocalDrive};
+    use suowen::extractor::{extract_text_file, route_extractor, ExtractorKind};
+    use suowen::index::{SavedView, ScanPhase, SearchFilter, SearchHit, SortOrder, Store};
+    use suowen::power::query_power_state;
+    use suowen::query::{compile_query, extract_inline_modifiers};
+    use suowen::subproc::{
         current_worker_executable, run_subprocess_extract, DEFAULT_SUBPROC_TIMEOUT,
     };
-    use docsift::watcher::{WatchConfig, WatchHandle};
-    use regex::RegexBuilder;
+    use suowen::watcher::{WatchConfig, WatchHandle};
     use windows_sys::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HMODULE, HWND,
         LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -613,14 +613,30 @@ mod win_gui {
 
     fn default_db_path() -> PathBuf {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local).join("DocSift").join("index.db");
+            let new_dir = PathBuf::from(&local).join("SuoWen");
+            let new_db = new_dir.join("index.db");
+            if !new_db.exists() {
+                // Seamless one-time migration from legacy DocSift index directory
+                let old_dir = PathBuf::from(&local).join("DocSift");
+                let old_db = old_dir.join("index.db");
+                if old_db.is_file() && fs::create_dir_all(&new_dir).is_ok() {
+                    let _ = fs::copy(&old_db, &new_db);
+                    for suffix in ["index.db-wal", "index.db-shm"] {
+                        let old_aux = old_dir.join(suffix);
+                        if old_aux.is_file() {
+                            let _ = fs::copy(&old_aux, new_dir.join(suffix));
+                        }
+                    }
+                }
+            }
+            return new_db;
         }
-        PathBuf::from("docsift-index.db")
+        PathBuf::from("suowen-index.db")
     }
 
     fn worker_exe_for_gui() -> Option<PathBuf> {
         let gui_exe = current_worker_executable()?;
-        let sibling = gui_exe.with_file_name("docsift.exe");
+        let sibling = gui_exe.with_file_name("suowen.exe");
         if sibling.exists() {
             Some(sibling)
         } else {
@@ -775,10 +791,10 @@ mod win_gui {
         let mut instance_mutex: HANDLE = null_mut();
         if custom_db.is_none() {
             unsafe {
-                let mtx_name = to_wide("Local\\DocSiftGuiSingleInstance");
+                let mtx_name = to_wide("Local\\SuoWenGuiSingleInstance");
                 instance_mutex = CreateMutexW(null(), 0, mtx_name.as_ptr());
                 if !instance_mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                    let cls = to_wide("DocSiftMainWindow");
+                    let cls = to_wide("SuoWenMainWindow");
                     let existing = FindWindowW(cls.as_ptr(), null());
                     if !existing.is_null() {
                         if let Some(ref dir_path) = initial_path {
@@ -881,7 +897,7 @@ mod win_gui {
 
             let hinstance = GetModuleHandleW(null());
             let app_icon = load_app_icon(hinstance);
-            let class_name = to_wide("DocSiftMainWindow");
+            let class_name = to_wide("SuoWenMainWindow");
             let wc = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(wnd_proc),
@@ -896,7 +912,7 @@ mod win_gui {
             };
             RegisterClassW(&wc);
 
-            let set_class_name = to_wide("DocSiftSettingsWindow");
+            let set_class_name = to_wide("SuoWenSettingsWindow");
             let wc_set = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(settings_wnd_proc),
@@ -912,9 +928,9 @@ mod win_gui {
             RegisterClassW(&wc_set);
 
             let title = to_wide(if init_lang.is_en() {
-                "DocSift"
+                "SuoWen"
             } else {
-                "DocSift 文档筛"
+                "SuoWen 索文"
             });
             let hwnd = CreateWindowExW(
                 0,
@@ -4587,7 +4603,7 @@ mod win_gui {
             return;
         };
 
-        set_window_text(hwnd, if en { "DocSift" } else { "DocSift 文档筛" });
+        set_window_text(hwnd, if en { "SuoWen" } else { "SuoWen 索文" });
         set_window_text(
             h_rescan,
             match (en, scanning) {
@@ -5000,7 +5016,7 @@ mod win_gui {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_ICON;
         nid.hIcon = load_app_icon(GetModuleHandleW(null()));
-        let tip = to_wide("DocSift (Alt+Q)");
+        let tip = to_wide("SuoWen (Alt+Q)");
         for (dst, &src) in nid.szTip.iter_mut().zip(tip.iter()) {
             *dst = src;
         }
@@ -5109,7 +5125,7 @@ mod win_gui {
             return true;
         }
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(env_p) = std::env::var("DOCSIFT_PDFIUM_PATH") {
+        if let Ok(env_p) = std::env::var("SUOWEN_PDFIUM_PATH") {
             if !env_p.trim().is_empty() {
                 candidates.push(PathBuf::from(env_p));
             }
@@ -7124,7 +7140,7 @@ mod win_gui {
                         .unwrap_or_else(|| PathBuf::from("."))
                 })
                 .unwrap_or_else(|| PathBuf::from("."));
-            let out_path = db_dir.join("docsift-results.csv");
+            let out_path = db_dir.join("suowen-results.csv");
             let mut csv = String::from("\u{FEFF}path,size_bytes,modified,score,snippet\r\n");
             for h in &st.hits {
                 let esc =
@@ -7703,7 +7719,7 @@ mod win_gui {
         });
 
         let hinstance = GetModuleHandleW(null());
-        let cls = to_wide("DocSiftSettingsWindow");
+        let cls = to_wide("SuoWenSettingsWindow");
         let title = to_wide(if en {
             "Index Folders & Settings"
         } else {
@@ -7998,9 +8014,9 @@ mod win_gui {
         );
         mk_sub(
             if en {
-                "Excluded folder names (comma-separated, also supports .docsiftignore)"
+                "Excluded folder names (comma-separated, also supports .suowenignore)"
             } else {
-                "排除目录名（逗号分隔，同时支持目录内 .docsiftignore）"
+                "排除目录名（逗号分隔，同时支持目录内 .suowenignore）"
             },
             20,
             y_s3 + 24,
@@ -8582,31 +8598,31 @@ mod win_gui {
                                 .map(|d| get_window_text(d.edit_sem_endpoint))
                                 .unwrap_or_default()
                         });
-                        let (title, body, icon) =
-                            match docsift::rerank::parse_loopback_endpoint(&ep) {
-                                Ok((_, addr, _)) => {
-                                    match std::net::TcpStream::connect_timeout(
-                                        &addr,
-                                        std::time::Duration::from_secs(2),
-                                    ) {
-                                        Ok(_) => (
-                                            "连接成功",
-                                            format!("已连接到本机回环语义服务：{addr}"),
-                                            MB_OK | MB_ICONINFORMATION,
-                                        ),
-                                        Err(e) => (
-                                            "连接失败",
-                                            format!("地址有效但本机服务未启动（{addr}）：\n{e}"),
-                                            MB_OK | MB_ICONWARNING,
-                                        ),
-                                    }
+                        let (title, body, icon) = match suowen::rerank::parse_loopback_endpoint(&ep)
+                        {
+                            Ok((_, addr, _)) => {
+                                match std::net::TcpStream::connect_timeout(
+                                    &addr,
+                                    std::time::Duration::from_secs(2),
+                                ) {
+                                    Ok(_) => (
+                                        "连接成功",
+                                        format!("已连接到本机回环语义服务：{addr}"),
+                                        MB_OK | MB_ICONINFORMATION,
+                                    ),
+                                    Err(e) => (
+                                        "连接失败",
+                                        format!("地址有效但本机服务未启动（{addr}）：\n{e}"),
+                                        MB_OK | MB_ICONWARNING,
+                                    ),
                                 }
-                                Err(msg) => (
-                                    "地址校验未通过",
-                                    format!("{msg}\n\n示例：http://127.0.0.1:11434"),
-                                    MB_OK | MB_ICONWARNING,
-                                ),
-                            };
+                            }
+                            Err(msg) => (
+                                "地址校验未通过",
+                                format!("{msg}\n\n示例：http://127.0.0.1:11434"),
+                                MB_OK | MB_ICONWARNING,
+                            ),
+                        };
                         MessageBoxW(hwnd, to_wide(&body).as_ptr(), to_wide(title).as_ptr(), icon);
                     }
                     ID_SET_BTN_SAVE => {
@@ -8614,7 +8630,7 @@ mod win_gui {
                         MessageBoxW(
                             hwnd,
                             to_wide("设置已保存并在后台生效。").as_ptr(),
-                            to_wide("DocSift 设置").as_ptr(),
+                            to_wide("SuoWen 设置").as_ptr(),
                             MB_OK | MB_ICONINFORMATION,
                         );
                     }
@@ -8775,7 +8791,7 @@ mod win_gui {
 
         thread::spawn(move || {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-            let prog_cb = |p: docsift::index::ScanProgress| {
+            let prog_cb = |p: suowen::index::ScanProgress| {
                 let msg = match p.phase {
                     ScanPhase::Discovering => format!(
                         "正在扫描磁盘目录... 已发现 {} 个文件 ({:.0} 文件/秒)",
@@ -8896,7 +8912,7 @@ mod win_gui {
             MF_STRING,
             ID_TRAY_SHOW,
             to_wide(if en {
-                "Show DocSift (Alt+Q)"
+                "Show SuoWen (Alt+Q)"
             } else {
                 "显示搜索窗口 (Alt+Q)"
             })
@@ -8941,7 +8957,7 @@ mod win_gui {
             menu,
             MF_STRING,
             ID_TRAY_EXIT,
-            to_wide(if en { "Quit DocSift" } else { "退出 DocSift" }).as_ptr(),
+            to_wide(if en { "Quit SuoWen" } else { "退出 SuoWen" }).as_ptr(),
         );
 
         let mut pt: POINT = zeroed();

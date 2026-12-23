@@ -8,9 +8,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use docsift::index::{SearchFilter, SortOrder, Store};
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use suowen::index::{SearchFilter, SortOrder, Store};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -20,7 +20,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "docsift-v030-{label}-{}-{nanos}",
+        "suowen-v030-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -217,7 +217,7 @@ $g.Dispose(); $bmp.Dispose(); $font.Dispose()
 fn indexes_v030_formats_and_executes_wildcards_filters_and_sorting() {
     let root = make_temp_dir("corpus");
     let db_dir = make_temp_dir("db");
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_docsift"));
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_suowen"));
 
     // 1. OFD (China national e-document)
     write_zip_entries(

@@ -270,30 +270,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "docsift"
-version = "0.2.0"
-dependencies = [
- "calamine",
- "cfb",
- "encoding_rs",
- "flate2",
- "lopdf",
- "notify",
- "pinyin",
- "quick-xml 0.36.2",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sevenz-rust",
- "tar",
- "unicode-normalization",
- "windows",
- "windows-sys 0.59.0",
- "zip 2.6.1",
-]
-
-[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -972,6 +948,30 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "suowen"
+version = "0.2.0"
+dependencies = [
+ "calamine",
+ "cfb",
+ "encoding_rs",
+ "flate2",
+ "lopdf",
+ "notify",
+ "pinyin",
+ "quick-xml 0.36.2",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sevenz-rust",
+ "tar",
+ "unicode-normalization",
+ "windows",
+ "windows-sys 0.59.0",
+ "zip 2.6.1",
+]
 
 [[package]]
 name = "syn"

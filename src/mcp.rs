@@ -1,7 +1,7 @@
 //! Minimal, zero-extra-dependency MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio.
 //!
 //! Allows AI coding/document assistants (Claude Desktop, Cursor, Antigravity, etc.) to search
-//! the local DocSift index, read document excerpts, and inspect recent files 100% offline.
+//! the local SuoWen index, read document excerpts, and inspect recent files 100% offline.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
@@ -58,7 +58,7 @@ pub fn run_mcp_process(db_path: &Path) -> i32 {
     let store = match Store::open(db_path) {
         Ok(s) => s,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "docsift mcp: failed to open db: {err}");
+            let _ = writeln!(io::stderr(), "suowen mcp: failed to open db: {err}");
             return 1;
         }
     };
@@ -67,7 +67,7 @@ pub fn run_mcp_process(db_path: &Path) -> i32 {
     let reader = BufReader::new(stdin.lock());
     let writer = stdout.lock();
     if let Err(err) = serve_stdio(&store, reader, writer) {
-        let _ = writeln!(io::stderr(), "docsift mcp: io error: {err}");
+        let _ = writeln!(io::stderr(), "suowen mcp: io error: {err}");
         return 1;
     }
     0
@@ -94,7 +94,7 @@ pub fn handle_jsonrpc_message(store: &Store, req: &Value) -> Option<Value> {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": {} },
                 "serverInfo": {
-                    "name": "docsift",
+                    "name": "suowen",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }
@@ -138,7 +138,7 @@ pub fn handle_jsonrpc_message(store: &Store, req: &Value) -> Option<Value> {
 fn tool_definitions() -> Value {
     json!([
         {
-            "name": "docsift_search",
+            "name": "suowen_search",
             "description": "Full-text local document search across PDF, Office/WPS, OFD, XMind, archives, images (OCR), notebooks, and code. Supports boolean (& | !), phrases, prefix wildcards (*), Chinese Pinyin filenames, inline modifiers (ext:pdf path:work size:>10kb mtime:7d), and regex mode.",
             "inputSchema": {
                 "type": "object",
@@ -156,7 +156,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "docsift_read_excerpt",
+            "name": "suowen_read_excerpt",
             "description": "Reads extracted plain text from a local file (including Office, PDF, OFD, archives, notebooks, and text files) with character offset/limit slicing.",
             "inputSchema": {
                 "type": "object",
@@ -169,7 +169,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "docsift_recent_files",
+            "name": "suowen_recent_files",
             "description": "Lists recently modified indexed documents as a local work timeline.",
             "inputSchema": {
                 "type": "object",
@@ -180,15 +180,15 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "docsift_index_status",
-            "description": "Returns DocSift index statistics, configured roots, power state, and tokenizer version.",
+            "name": "suowen_index_status",
+            "description": "Returns SuoWen index statistics, configured roots, power state, and tokenizer version.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
             }
         },
         {
-            "name": "docsift_issue_files",
+            "name": "suowen_issue_files",
             "description": "Lists skipped or failed files (e.g. encrypted PDFs, unreadable binaries) with diagnostic reasons.",
             "inputSchema": {
                 "type": "object",
@@ -217,7 +217,7 @@ fn tool_err(msg: impl Into<String>) -> Value {
 
 fn dispatch_tool(store: &Store, name: &str, args: &Value) -> Value {
     match name {
-        "docsift_search" => {
+        "suowen_search" => {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");
             let limit = args
                 .get("limit")
@@ -251,7 +251,7 @@ fn dispatch_tool(store: &Store, name: &str, args: &Value) -> Value {
                 Err(err) => tool_err(format!("search failed: {err}")),
             }
         }
-        "docsift_read_excerpt" => {
+        "suowen_read_excerpt" => {
             let Some(path) = args.get("path").and_then(Value::as_str) else {
                 return tool_err("missing required argument 'path'");
             };
@@ -290,7 +290,7 @@ fn dispatch_tool(store: &Store, name: &str, args: &Value) -> Value {
                 Err(err) => tool_err(format!("read excerpt failed: {err}")),
             }
         }
-        "docsift_recent_files" => {
+        "suowen_recent_files" => {
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -302,11 +302,11 @@ fn dispatch_tool(store: &Store, name: &str, args: &Value) -> Value {
                 Err(err) => tool_err(format!("recent files failed: {err}")),
             }
         }
-        "docsift_index_status" => match store.status() {
+        "suowen_index_status" => match store.status() {
             Ok(st) => tool_ok(json!(st)),
             Err(err) => tool_err(format!("status failed: {err}")),
         },
-        "docsift_issue_files" => {
+        "suowen_issue_files" => {
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -333,7 +333,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("docsift-mcp-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("suowen-mcp-{}-{nanos}", std::process::id()));
         let root = dir.join("docs");
         fs::create_dir_all(&root).expect("mkdir");
         let file = root.join("2026财务报表.txt");
@@ -348,8 +348,8 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"docsift_search","arguments":{"query":"cwbb"}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"docsift_recent_files","arguments":{"limit":5}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"suowen_search","arguments":{"query":"cwbb"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"suowen_recent_files","arguments":{"limit":5}}}),
         );
         let mut out = Vec::new();
         serve_stdio(&store, io::Cursor::new(input.as_bytes()), &mut out).expect("serve");
@@ -360,7 +360,7 @@ mod tests {
             .collect();
         // 4 responses (notification produces no response)
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "docsift");
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "suowen");
         assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
         let search_txt = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(search_txt.contains("2026财务报表.txt"), "got: {search_txt}");

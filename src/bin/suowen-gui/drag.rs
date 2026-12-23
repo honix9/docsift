@@ -1,4 +1,4 @@
-//! Native Windows Shell OLE drag-and-drop (`CF_HDROP` / `IShellItemArray`) for DocSift.
+//! Native Windows Shell OLE drag-and-drop (`CF_HDROP` / `IShellItemArray`) for SuoWen.
 //!
 //! Allows dragging one or multiple search results directly from the virtual results
 //! ledger into File Explorer, WeChat, Outlook, browsers, WPS, or VS Code with native

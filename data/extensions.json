@@ -1,5 +1,5 @@
 {
-  "source": "DocSift common extension sampling corpus",
+  "source": "SuoWen common extension sampling corpus",
   "count": 404,
   "enabled": [
     ".djvu",

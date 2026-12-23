@@ -1,15 +1,15 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
-PackageIdentifier: DocSift.DocSift
+PackageIdentifier: SuoWen.SuoWen
 PackageVersion: 0.2.0
 PackageLocale: en-US
-Publisher: DocSift Open Source
-PublisherUrl: https://github.com/honix9/docsift
-PackageName: DocSift
-PackageUrl: https://github.com/honix9/docsift
+Publisher: SuoWen Open Source
+PublisherUrl: https://github.com/honix9/suowen
+PackageName: SuoWen
+PackageUrl: https://github.com/honix9/suowen
 License: MIT OR Apache-2.0
 ShortDescription: Lightweight, low-memory, pure-local full-text document search engine (Rust + native Win32 GUI)
 Description: >-
-  DocSift indexes and searches Office, WPS, OFD, PDF (including scanned OCR and optional PDFium),
+  SuoWen indexes and searches Office, WPS, OFD, PDF (including scanned OCR and optional PDFium),
   ebooks, archives, email, SQLite, Jupyter notebooks, and source code locally with <5 MB resident RAM,
   zero cloud telemetry, and disk-friendly whitelist roots.
 Tags:
@@ -23,8 +23,8 @@ Installers:
   - Architecture: x64
     InstallerType: inno
     Scope: user
-    InstallerUrl: https://github.com/honix9/docsift/releases/download/v0.2.0/DocSift-Setup-0.2.0-x64-Full.exe
-    InstallerSha256: E92E2E9C6771DF60F2E44D73A636703DC6FB589F021D1ABA7B10C3995DDFBAA7
+    InstallerUrl: https://github.com/honix9/suowen/releases/download/v0.2.0/SuoWen-Setup-0.2.0-x64-Full.exe
+    InstallerSha256: F15D3099DD14732D8CCE421E1C01205B75174F5992F87D3BFE5E3E3446ECF97F
     InstallerSwitches:
       Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
       SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART

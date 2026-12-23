@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use docsift::index::Store;
+use suowen::index::Store;
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -14,7 +14,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "docsift-crash-{label}-{}-{nanos}",
+        "suowen-crash-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -36,7 +36,7 @@ fn recovers_cleanly_after_mid_index_kill() {
         }
     }
 
-    let exe = env!("CARGO_BIN_EXE_docsift");
+    let exe = env!("CARGO_BIN_EXE_suowen");
     let mut child = Command::new(exe)
         .arg("index")
         .arg("--db")

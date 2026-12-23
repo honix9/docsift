@@ -10,7 +10,9 @@ use std::time::UNIX_EPOCH;
 use crate::errkind::{AppError, ErrorKind};
 
 /// Per-directory ignore filename supporting `.gitignore`-style exclusion patterns.
-pub const IGNORE_FILE_NAME: &str = ".docsiftignore";
+pub const IGNORE_FILE_NAME: &str = ".suowenignore";
+/// Legacy ignore filename recognized for backward compatibility with earlier DocSift releases.
+const LEGACY_IGNORE_FILE_NAME: &str = ".docsiftignore";
 
 /// Default directory names excluded from scanning to protect SSD/HDD health and privacy.
 pub const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
@@ -323,7 +325,7 @@ fn deduplicate_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Walks all provided root directories without following symlinks and collects file metadata.
-/// Automatically respects per-directory `.docsiftignore` files when present.
+/// Automatically respects per-directory `.suowenignore` files when present.
 pub fn scan_roots(roots: &[PathBuf], config: &ScanConfig) -> ScanOutput {
     scan_roots_with_control(roots, config, None, None)
 }
@@ -375,9 +377,15 @@ pub fn scan_roots_with_control(
             break;
         }
         let ignore_file = dir.join(IGNORE_FILE_NAME);
-        let rules = if ignore_file.is_file() {
+        let legacy_ignore = dir.join(LEGACY_IGNORE_FILE_NAME);
+        let rules = if ignore_file.is_file() || legacy_ignore.is_file() {
             let mut next = (*parent_rules).clone();
-            next.extend_from_file(&ignore_file);
+            if legacy_ignore.is_file() {
+                next.extend_from_file(&legacy_ignore);
+            }
+            if ignore_file.is_file() {
+                next.extend_from_file(&ignore_file);
+            }
             Rc::new(next)
         } else {
             parent_rules
@@ -454,6 +462,7 @@ pub fn scan_roots_with_control(
             if file_type.is_file() {
                 if let Some(name) = entry.file_name().to_str() {
                     if name.eq_ignore_ascii_case(IGNORE_FILE_NAME)
+                        || name.eq_ignore_ascii_case(LEGACY_IGNORE_FILE_NAME)
                         || rules.matches_file(name, &path)
                     {
                         output.excluded += 1;
@@ -542,7 +551,7 @@ mod tests {
             .expect("clock")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "docsift-scanner-{label}-{}-{nanos}",
+            "suowen-scanner-{label}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create temp dir");

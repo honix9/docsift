@@ -5,10 +5,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use docsift::errkind::ErrorKind;
-use docsift::extractor::DEFAULT_MAX_BYTES;
-use docsift::index::Store;
-use docsift::subproc::run_subprocess_extract;
+use suowen::errkind::ErrorKind;
+use suowen::extractor::DEFAULT_MAX_BYTES;
+use suowen::index::Store;
+use suowen::subproc::run_subprocess_extract;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -18,7 +18,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir =
-        std::env::temp_dir().join(format!("docsift-m4-{label}-{}-{nanos}", std::process::id()));
+        std::env::temp_dir().join(format!("suowen-m4-{label}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -84,7 +84,7 @@ fn write_minimal_pdf(path: &Path, text: Option<&str>) {
 
 #[test]
 fn subprocess_extracts_office_pdf_and_archive_safely() {
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_docsift"));
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_suowen"));
     let root = make_temp_dir("formats");
     let db_dir = make_temp_dir("db");
 
@@ -238,7 +238,7 @@ fn subprocess_isolates_timeout_and_worker_crash() {
     let sample = root.join("a.docx");
     fs::write(&sample, b"dummy").expect("write");
 
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_docsift"));
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_suowen"));
     let timeout_err =
         run_subprocess_extract(&exe, &sample, DEFAULT_MAX_BYTES, Duration::from_nanos(1))
             .expect_err("1ns timeout must trigger timeout or clean error");

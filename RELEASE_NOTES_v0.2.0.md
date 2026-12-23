@@ -1,8 +1,10 @@
-# DocSift v0.2.0 — Aesthetic Overhaul, Master-Detail Reader & Smart Full-Disk Dual-Layer Index
+# SuoWen (索文) v0.2.0 — Rebrand, Aesthetic Overhaul, Master-Detail Reader & Smart Full-Disk Dual-Layer Index
+
+> **Rebrand Notice**: Formerly *DocSift*, now renamed to **SuoWen (索文)** to eliminate naming collisions on GitHub. Existing users upgrading automatically migrate their `%LOCALAPPDATA%\DocSift\index.db` index and `.docsiftignore` rules with zero data loss.
 
 **License**: MIT OR Apache-2.0 (zero GPL/LGPL static dependencies, zero Electron/WebView2)
 
-**DocSift** is a pure-Rust + SQLite FTS5 + native Win32/GDI+ local full-text document search engine with ~4 MB idle RAM, Chinese Pinyin / WPS / OFD / PDFium support, offline MCP server (`docsift mcp`), and built-in **Secret Firewall**.
+**SuoWen** is a pure-Rust + SQLite FTS5 + native Win32/GDI+ local full-text document search engine with ~4 MB idle RAM, Chinese Pinyin / WPS / OFD / PDFium support, offline MCP server (`suowen mcp`), and built-in **Secret Firewall**.
 
 ---
 
@@ -31,10 +33,10 @@
 
 | Artifact | Size | SHA256 | Notes |
 |---|---:|---|---|
-| **`DocSift-Setup-0.2.0-x64-Full.exe`** | 7.13 MB | `e92e2e9c6771df60f2e44d73a636703dc6fb589f021d1aba7b10c3995ddfbaa7` | Recommended Windows installer (bundles dynamic Apache-2.0 `pdfium.dll`) |
-| **`DocSift-Setup-0.2.0-x64-Lite.exe`** | 4.38 MB | `c959c42d64b8cbf9d3a805fcb75648344061aeebe74c81aba91a0622c14880f0` | Zero external DLLs (`lopdf` + WinRT scanned PDF OCR) |
-| **`DocSift-0.2.0-windows-x64-full-pdfium.zip`** | 8.76 MB | `c543ede19f1a97e5f537e277af4bf2813758b8c5d96a8ff5d64f5c76f7718d64` | Portable Full PDFium edition |
-| **`DocSift-0.2.0-windows-x64-portable.zip`** | 4.97 MB | `d4b5aaa485c91e3b87e9e84a881c07b13f7034bbb361a0428f0eff7cde9301df` | Portable Lite edition |
+| **`SuoWen-Setup-0.2.0-x64-Full.exe`** | 7.13 MB | `f15d3099dd14732d8cce421e1c01205b75174f5992f87d3bfe5e3e3446ecf97f` | Recommended Windows installer (bundles dynamic Apache-2.0 `pdfium.dll`) |
+| **`SuoWen-Setup-0.2.0-x64-Lite.exe`** | 4.38 MB | `8836abb1168f36934208bb940959345964ccd07da96bd0c979cfe6907983ad5d` | Zero external DLLs (`lopdf` + WinRT scanned PDF OCR) |
+| **`SuoWen-0.2.0-windows-x64-full-pdfium.zip`** | 8.77 MB | `9d7fd49c7eff174b70844b3c43e88201cdf538b9fe073ae6566eff8d63fbbe24` | Portable Full PDFium edition |
+| **`SuoWen-0.2.0-windows-x64-portable.zip`** | 4.97 MB | `150e027032a0d42a76b0ee94b5926fa340a701a123da3537b90caa77577d404f` | Portable Lite edition |
 
 ---
 
@@ -44,6 +46,6 @@ Because this open-source release is unsigned (no commercial Authenticode certifi
 
 1. Verify the downloaded file against `SHA256SUMS.txt`:
    ```powershell
-   Get-FileHash .\DocSift-Setup-0.2.0-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\SuoWen-Setup-0.2.0-x64-Full.exe -Algorithm SHA256
    ```
 2. Click **More info → Run anyway** after verifying the hash, or build from source via `cargo build --release`.

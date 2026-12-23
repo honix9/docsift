@@ -1,4 +1,4 @@
-//! Binary entrypoint for the `docsift` CLI.
+//! Binary entrypoint for the `suowen` CLI.
 
 use std::io;
 use std::process::ExitCode;
@@ -7,6 +7,6 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let code = docsift::cli::run(&args, &mut stdout, &mut stderr);
+    let code = suowen::cli::run(&args, &mut stdout, &mut stderr);
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

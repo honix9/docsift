@@ -1,6 +1,6 @@
 //! Optional NTFS USN Journal fast-change probe for elevated Windows sessions.
 //!
-//! When running with volume-query privileges, DocSift compares the drive's current
+//! When running with volume-query privileges, SuoWen compares the drive's current
 //! `(journal_id, next_usn)` against the last persisted checkpoint to skip redundant directory walks
 //! on completely unmodified volumes in sub-millisecond time. Standard non-admin users seamlessly
 //! fall back to regular incremental scanning with zero errors.

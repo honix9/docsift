@@ -1,4 +1,4 @@
-//! Design token system for DocSift native Win32 UI.
+//! Design token system for SuoWen native Win32 UI.
 //!
 //! Light: "Archival Vellum & Prussian Ink"
 //! Dark:  "Darkroom Loupe & Cobalt Blueprint"
