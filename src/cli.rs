@@ -30,6 +30,7 @@ pub const fn usage_text() -> &'static str {
         "  reset    One-click clear of all indexed entries while keeping settings\n",
         "  optimize Compact FTS5 inverted index segments and VACUUM SQLite database\n",
         "  embed    Build or refresh persistent local document vectors (loopback server)\n",
+        "  update   Check GitHub Releases for a newer WispSeek version (opt-in, HTTPS only)\n",
         "  doctor   Run self-diagnostics on runtime capabilities and SQLite index health\n",
         "  direct   Zero-write streaming text search over a directory (no index DB)\n",
         "  bench    Generate synthetic corpus and benchmark write/query latency\n",
@@ -66,6 +67,7 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
         "reset" => run_reset(&args[1..], stdout, stderr),
         "optimize" => run_optimize(&args[1..], stdout, stderr),
         "embed" => run_embed(&args[1..], stdout, stderr),
+        "update" => run_update(&args[1..], stdout, stderr),
         "doctor" => run_doctor(&args[1..], stdout, stderr),
         "direct" => run_direct(&args[1..], stdout, stderr),
         "bench" => run_bench(&args[1..], stdout, stderr),
@@ -75,6 +77,72 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
             let _ = writeln!(stderr, "unknown command \"{unknown}\"\n");
             let _ = stderr.write_all(usage_text().as_bytes());
             2
+        }
+    }
+}
+
+fn run_update<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let mut as_json = false;
+    for a in args {
+        match a.as_ref() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek update [--check] [--json]\nChecks GitHub Releases (HTTPS + system proxy) for updates matching this edition."
+                );
+                return 0;
+            }
+            "--check" => {}
+            "--json" => as_json = true,
+            other => {
+                let _ = writeln!(stderr, "unknown flag for update: {other}");
+                return 2;
+            }
+        }
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let current = env!("CARGO_PKG_VERSION");
+    match crate::updater::check_for_update(current, &exe_dir) {
+        Ok(crate::updater::UpdateCheckOutcome::UpToDate { current, latest }) => {
+            if as_json {
+                let _ = writeln!(
+                    stdout,
+                    "{{\"status\":\"up_to_date\",\"current\":\"{current}\",\"latest\":\"{latest}\"}}"
+                );
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "WispSeek v{current} is already up to date (latest: v{latest})."
+                );
+            }
+            0
+        }
+        Ok(crate::updater::UpdateCheckOutcome::UpdateAvailable(info)) => {
+            if as_json {
+                let val = serde_json::json!({
+                    "status": "update_available",
+                    "current": current,
+                    "latest": info.version,
+                    "asset": info.asset_name,
+                    "size": info.asset_size,
+                    "url": info.html_url,
+                });
+                let _ = writeln!(stdout, "{val}");
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "Update available: v{current} -> v{} ({}, {} bytes)\n{}",
+                    info.version, info.asset_name, info.asset_size, info.html_url
+                );
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(stderr, "update check failed: {e}");
+            1
         }
     }
 }

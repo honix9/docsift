@@ -16,5 +16,6 @@ pub mod scanner;
 pub mod secrets;
 pub mod subproc;
 pub mod tokenizer;
+pub mod updater;
 pub mod usn;
 pub mod watcher;

@@ -15,6 +15,8 @@ mod gfx;
 mod launcher;
 #[cfg(windows)]
 mod theme;
+#[cfg(windows)]
+mod update_ui;
 
 #[cfg(not(windows))]
 fn main() {
@@ -30,7 +32,7 @@ fn main() {
 
 #[cfg(windows)]
 mod win_gui {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::OsStr;
     use std::fs;
     use std::mem::{size_of, zeroed};
@@ -334,6 +336,7 @@ mod win_gui {
     const ID_BTN_MODE_VISUAL: usize = 138;
     const ID_BTN_PAGE_PREV: usize = 139;
     const ID_BTN_PAGE_NEXT: usize = 140;
+    const ID_BTN_CHECK_UPDATE: usize = 141;
 
     // Popup menu command IDs
     const ID_DATE_MENU_BASE: usize = 160;
@@ -346,6 +349,7 @@ mod win_gui {
     const ID_TRAY_RESCAN: usize = 203;
     const ID_TRAY_SETTINGS: usize = 204;
     const ID_TRAY_EXIT: usize = 205;
+    const ID_TRAY_CHECK_UPDATE: usize = 206;
     const ID_CTX_OPEN_FILE: usize = 221;
     const ID_CTX_OPEN_DIR: usize = 222;
     const ID_CTX_COPY_PATH: usize = 223;
@@ -385,6 +389,8 @@ mod win_gui {
     const ID_SET_CHK_QUICK_LAUNCHER: usize = 321;
     const ID_SET_CHK_CJK_SEG: usize = 322;
     const ID_SET_BTN_BUILD_VEC: usize = 323;
+    const ID_SET_CHK_AUTO_UPDATE: usize = 324;
+    const ID_SET_BTN_CHECK_UPDATE: usize = 325;
     const ID_SET_DRIVE_BASE: usize = 330;
 
     const HOTKEY_ALT_Q: i32 = 1;
@@ -393,9 +399,12 @@ mod win_gui {
     const WM_SCAN_DONE: u32 = WM_APP + 2;
     const WM_VEC_BUILD_DONE: u32 = WM_APP + 8;
     const WM_SEMANTIC_READY: u32 = WM_APP + 9;
+    const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 10;
     const CF_HDROP_VAL: u32 = 15;
 
     type SemanticPendingSlot = Arc<Mutex<Option<(u64, Vec<SearchHit>, usize)>>>;
+    type UpdateCheckSlot =
+        Arc<Mutex<Option<(bool, Result<wispseek::updater::UpdateCheckOutcome, String>)>>>;
 
     const PREVIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
     const MAX_GUI_HITS: usize = 10_000;
@@ -413,6 +422,7 @@ mod win_gui {
         chk_all_names: HWND,
         chk_quick_launcher: HWND,
         chk_cjk_seg: HWND,
+        chk_auto_update: HWND,
         edit_excl_dirs: HWND,
         edit_excl_exts: HWND,
         edit_sem_endpoint: HWND,
@@ -551,6 +561,10 @@ mod win_gui {
         vec_build_msg: Arc<Mutex<String>>,
         search_gen: u64,
         semantic_pending: SemanticPendingSlot,
+        available_update: Option<wispseek::updater::ReleaseInfo>,
+        update_check_slot: UpdateCheckSlot,
+        update_checking: bool,
+        rc_update_pill: Cell<RECT>,
         search_focused: bool,
         hovered_ctrl: HWND,
         hovered_row: i32,
@@ -837,30 +851,55 @@ mod win_gui {
             .windows(2)
             .find(|w| w[0] == "--path")
             .map(|w| w[1].clone());
+        let cleanup_old_arg = cli_args.iter().any(|a| a == "--cleanup-old");
+
+        // Clean up any leftover `.old` portable-update binaries in background (zero startup stall).
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(dir) = exe_path.parent().map(Path::to_path_buf) {
+                thread::spawn(move || {
+                    if cleanup_old_arg {
+                        thread::sleep(std::time::Duration::from_millis(350));
+                    }
+                    wispseek::updater::cleanup_old_binaries(&dir);
+                });
+            }
+        }
 
         let mut instance_mutex: HANDLE = null_mut();
         if custom_db.is_none() {
             unsafe {
                 let mtx_name = to_wide("Local\\WispSeekGuiSingleInstance");
-                instance_mutex = CreateMutexW(null(), 0, mtx_name.as_ptr());
-                if !instance_mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                    let cls = to_wide("WispSeekMainWindow");
-                    let existing = FindWindowW(cls.as_ptr(), null());
-                    if !existing.is_null() {
-                        if let Some(ref dir_path) = initial_path {
-                            let bytes = dir_path.as_bytes();
-                            let cds = COPYDATASTRUCT {
-                                dwData: COPYDATA_PATH_MAGIC,
-                                cbData: bytes.len() as u32,
-                                lpData: bytes.as_ptr() as *mut _,
-                            };
-                            SendMessageW(existing, WM_COPYDATA, 0, &cds as *const _ as isize);
-                        } else {
-                            PostMessageW(existing, WM_WAKE_INSTANCE, 0, 0);
+                // When relaunched right after an auto-update swap, briefly wait for the exiting
+                // old process to release the single-instance mutex so we never exit spuriously.
+                let max_attempts = if cleanup_old_arg { 15 } else { 1 };
+                for attempt in 0..max_attempts {
+                    instance_mutex = CreateMutexW(null(), 0, mtx_name.as_ptr());
+                    if !instance_mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                        if attempt + 1 < max_attempts {
+                            CloseHandle(instance_mutex);
+                            instance_mutex = null_mut();
+                            thread::sleep(std::time::Duration::from_millis(200));
+                            continue;
                         }
+                        let cls = to_wide("WispSeekMainWindow");
+                        let existing = FindWindowW(cls.as_ptr(), null());
+                        if !existing.is_null() {
+                            if let Some(ref dir_path) = initial_path {
+                                let bytes = dir_path.as_bytes();
+                                let cds = COPYDATASTRUCT {
+                                    dwData: COPYDATA_PATH_MAGIC,
+                                    cbData: bytes.len() as u32,
+                                    lpData: bytes.as_ptr() as *mut _,
+                                };
+                                SendMessageW(existing, WM_COPYDATA, 0, &cds as *const _ as isize);
+                            } else {
+                                PostMessageW(existing, WM_WAKE_INSTANCE, 0, 0);
+                            }
+                        }
+                        CloseHandle(instance_mutex);
+                        return Ok(());
                     }
-                    CloseHandle(instance_mutex);
-                    return Ok(());
+                    break;
                 }
             }
         }
@@ -1599,6 +1638,10 @@ mod win_gui {
                     vec_build_msg: Arc::new(Mutex::new(String::new())),
                     search_gen: 0,
                     semantic_pending: Arc::new(Mutex::new(None)),
+                    available_update: None,
+                    update_check_slot: Arc::new(Mutex::new(None)),
+                    update_checking: false,
+                    rc_update_pill: Cell::new(zeroed()),
                     search_focused: true,
                     hovered_ctrl: null_mut(),
                     hovered_row: -1,
@@ -1681,6 +1724,7 @@ mod win_gui {
                 trigger_background_scan();
             }
             refresh_index_counts();
+            schedule_opt_in_auto_update_check();
             SetFocus(hwnd_search);
 
             let mut msg: MSG = zeroed();
@@ -1845,7 +1889,7 @@ mod win_gui {
                         if dlg.hovered_btn != hwnd && hwnd != st.hwnd_main {
                             let id = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(hwnd)
                                 as usize;
-                            if (ID_SET_ROOTS_LIST..=ID_SET_BTN_OPTIMIZE).contains(&id) {
+                            if (ID_SET_ROOTS_LIST..=ID_SET_BTN_CHECK_UPDATE).contains(&id) {
                                 dlg.hovered_btn = hwnd;
                                 return true;
                             }
@@ -4422,11 +4466,54 @@ mod win_gui {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
+            let mut pill_left_limit = client_rc.right - m;
+            if let Some(ref upd) = st.available_update {
+                let pill_text = if st.lang.is_en() {
+                    format!("↑ Update v{}", upd.version)
+                } else {
+                    format!("↑ 新版本 v{}", upd.version)
+                };
+                let pill_w = dip(if st.lang.is_en() { 112 } else { 108 }, d);
+                let pill_h = dip(20, d);
+                let pill_y = foot_rc.top + ((foot_rc.bottom - foot_rc.top) - pill_h) / 2;
+                let pill_rc = RECT {
+                    left: client_rc.right - m - pill_w,
+                    top: pill_y,
+                    right: client_rc.right - m,
+                    bottom: pill_y + pill_h,
+                };
+                st.rc_update_pill.set(pill_rc);
+                pill_left_limit = pill_rc.left - dip(12, d);
+                if let Some(gp) = gdip {
+                    gp.round_rect(
+                        hdc,
+                        &pill_rc,
+                        (pill_h as f32) * 0.5,
+                        Some(pal.accent_soft),
+                        Some((pal.accent, 1.0)),
+                    );
+                }
+                SelectObject(hdc, st.font_small_bold as HGDIOBJ);
+                SetTextColor(hdc, pal.accent);
+                let mut prc = pill_rc;
+                let wp = to_wide(&pill_text);
+                DrawTextW(
+                    hdc,
+                    wp.as_ptr(),
+                    (wp.len() - 1) as i32,
+                    &mut prc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(hdc, st.font_small as HGDIOBJ);
+            } else {
+                st.rc_update_pill.set(zeroed());
+            }
+
             SetTextColor(hdc, pal.ink_muted);
             let mut rrc = RECT {
                 left: client_rc.right / 2,
                 top: foot_rc.top + 1,
-                right: client_rc.right - m,
+                right: pill_left_limit,
                 bottom: foot_rc.bottom,
             };
             let wr = to_wide(&right_hint);
@@ -7377,7 +7464,7 @@ mod win_gui {
     ];
 
     unsafe fn show_more_menu(hwnd: HWND) {
-        let (en, dark, paused, regex_on, sem_on, h_btn) = STATE.with(|c| {
+        let (en, dark, paused, regex_on, sem_on, h_btn, avail_ver) = STATE.with(|c| {
             c.borrow()
                 .as_ref()
                 .map(|st| {
@@ -7388,9 +7475,10 @@ mod win_gui {
                         st.opt_regex,
                         st.opt_semantic,
                         st.hwnd_btn_more,
+                        st.available_update.as_ref().map(|u| u.version.clone()),
                     )
                 })
-                .unwrap_or((false, false, false, false, false, null_mut()))
+                .unwrap_or((false, false, false, false, false, null_mut(), None))
         });
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -7510,6 +7598,19 @@ mod win_gui {
                 "插入筛选语法模板..."
             })
             .as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let upd_label = match (&avail_ver, en) {
+            (Some(v), true) => format!("Update available (v{v})..."),
+            (Some(v), false) => format!("发现新版本 (v{v})..."),
+            (None, true) => format!("Check for updates (v{})...", env!("CARGO_PKG_VERSION")),
+            (None, false) => format!("检查更新 (当前 v{})...", env!("CARGO_PKG_VERSION")),
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_BTN_CHECK_UPDATE,
+            to_wide(&upd_label).as_ptr(),
         );
         track_menu_under(hwnd, h_btn, menu);
     }
@@ -8506,7 +8607,7 @@ mod win_gui {
         let drives = list_local_drives();
         let drive_extra = if drives.len() > 4 { 26 } else { 0 };
         let win_w = dip(632, d);
-        let win_h = dip(740 + drive_extra, d);
+        let win_h = dip(768 + drive_extra, d);
         let dlg = CreateWindowExW(
             0,
             cls.as_ptr(),
@@ -8958,9 +9059,20 @@ mod win_gui {
             y_s4 + 92,
             560,
         );
+        let chk_auto_update = mk_chk(
+            if en {
+                "Check for updates on startup (once per 24h, GitHub Releases only, no telemetry)"
+            } else {
+                "启动时自动检查新版本（每日最多一次，仅访问 GitHub Releases，不上传隐私）"
+            },
+            ID_SET_CHK_AUTO_UPDATE,
+            20,
+            y_s4 + 118,
+            576,
+        );
 
         // Footer Action Bar
-        let y_foot = y_s4 + 132;
+        let y_foot = y_s4 + 158;
         let footer_y = dip(y_foot, d);
         mk_btn(
             if en {
@@ -8971,23 +9083,31 @@ mod win_gui {
             ID_SET_BTN_SAVE,
             20,
             y_foot + 14,
-            120,
+            116,
             36,
         );
         mk_btn(
             if en { "Export JSON" } else { "导出配置" },
             ID_SET_BTN_EXPORT,
-            150,
+            144,
             y_foot + 14,
-            108,
+            102,
             36,
         );
         mk_btn(
             if en { "Optimize DB" } else { "优化索引库" },
             ID_SET_BTN_OPTIMIZE,
-            268,
+            254,
             y_foot + 14,
-            112,
+            106,
+            36,
+        );
+        mk_btn(
+            if en { "Check Update" } else { "检查更新" },
+            ID_SET_BTN_CHECK_UPDATE,
+            368,
+            y_foot + 14,
+            108,
             36,
         );
         mk_btn(
@@ -9014,6 +9134,7 @@ mod win_gui {
                     chk_all_names,
                     chk_quick_launcher,
                     chk_cjk_seg,
+                    chk_auto_update,
                     edit_excl_dirs,
                     edit_excl_exts,
                     edit_sem_endpoint,
@@ -9095,6 +9216,12 @@ mod win_gui {
                 usize::from(st.quick_launcher_mode),
                 0,
             );
+            let auto_upd = g
+                .get_setting("update.auto_check")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v == "true" || v == "1");
+            SendMessageW(dlg.chk_auto_update, BM_SETCHECK, usize::from(auto_upd), 0);
 
             if let Ok((dirs, exts)) = g.list_exclusions() {
                 set_window_text(dlg.edit_excl_dirs, &dirs.join(", "));
@@ -9143,6 +9270,7 @@ mod win_gui {
                 let _ = g.set_setting("index_all_filenames", chk(dlg.chk_all_names));
                 let _ = g.set_setting("cjk_boundary_filter", chk(dlg.chk_cjk_seg));
                 let _ = g.set_setting("ui.quick_launcher", if ql_on { "1" } else { "0" });
+                let _ = g.set_setting("update.auto_check", chk(dlg.chk_auto_update));
                 let _ = g.set_semantic_config(&sem_ep, &sem_mdl);
 
                 if let Ok((old_dirs, old_exts)) = g.list_exclusions() {
@@ -9575,6 +9703,9 @@ mod win_gui {
                             );
                         }
                     }
+                    ID_SET_BTN_CHECK_UPDATE => {
+                        trigger_update_check(true);
+                    }
                     ID_SET_BTN_OPTIMIZE => {
                         let rep_msg = STATE.with(|cell| {
                             let b = cell.borrow();
@@ -9845,6 +9976,223 @@ mod win_gui {
         }
     }
 
+    fn current_exe_dir() -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn now_unix_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    /// Runs a silent, opt-in update check after startup if `update.auto_check` is enabled
+    /// and at least 24 hours have passed since the previous check.
+    unsafe fn schedule_opt_in_auto_update_check() {
+        let should_run = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            let g = st.store.lock().ok()?;
+            let enabled = g
+                .get_setting("update.auto_check")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v == "true" || v == "1");
+            if !enabled {
+                return None;
+            }
+            let last_ts = g
+                .get_setting("update.last_check_ts")
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            if now_unix_secs().saturating_sub(last_ts) < wispseek::updater::AUTO_CHECK_INTERVAL_SECS
+            {
+                return None;
+            }
+            Some((st.hwnd_main as usize, Arc::clone(&st.update_check_slot)))
+        });
+
+        let Some((main_raw, slot)) = should_run else {
+            return;
+        };
+
+        let exe_dir = current_exe_dir();
+        thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_secs(4));
+            let res = wispseek::updater::check_for_update(env!("CARGO_PKG_VERSION"), &exe_dir);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((false, res));
+            }
+            PostMessageW(main_raw as HWND, WM_UPDATE_CHECK_DONE, 0, 0);
+        });
+    }
+
+    unsafe fn trigger_update_check(interactive: bool) {
+        // If we already know an update is available and the user clicked manually,
+        // open the update dialog immediately without waiting for another network roundtrip.
+        let cached = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            let upd = st.available_update.clone()?;
+            Some((st.hwnd_main, upd, st.dark_mode, st.lang.is_en(), st.dpi))
+        });
+        if interactive {
+            if let Some((owner, upd, dark, en, dpi)) = cached {
+                crate::update_ui::show_update_dialog(
+                    owner,
+                    upd,
+                    env!("CARGO_PKG_VERSION"),
+                    current_exe_dir(),
+                    dark,
+                    en,
+                    dpi,
+                );
+                return;
+            }
+        }
+
+        let launch = STATE.with(|c| {
+            let mut b = c.borrow_mut();
+            let st = b.as_mut()?;
+            if st.update_checking {
+                return None;
+            }
+            st.update_checking = true;
+            Some((
+                st.hwnd_main as usize,
+                Arc::clone(&st.update_check_slot),
+                st.lang.is_en(),
+            ))
+        });
+
+        let Some((main_raw, slot, en)) = launch else {
+            return;
+        };
+
+        if interactive {
+            set_status_override(Some(if en {
+                "Checking GitHub for updates...".to_string()
+            } else {
+                "正在向 GitHub 检查更新...".to_string()
+            }));
+        }
+
+        let exe_dir = current_exe_dir();
+        thread::spawn(move || {
+            let res = wispseek::updater::check_for_update(env!("CARGO_PKG_VERSION"), &exe_dir);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((interactive, res));
+            }
+            PostMessageW(main_raw as HWND, WM_UPDATE_CHECK_DONE, 0, 0);
+        });
+    }
+
+    unsafe fn handle_update_check_done(hwnd: HWND) {
+        let payload = STATE.with(|c| {
+            let mut b = c.borrow_mut();
+            let st = b.as_mut()?;
+            st.update_checking = false;
+            let item = st.update_check_slot.lock().ok()?.take()?;
+            if let Ok(mut g) = st.store.lock() {
+                let _ = g.set_setting("update.last_check_ts", &now_unix_secs().to_string());
+            }
+            let skipped = st
+                .store
+                .lock()
+                .ok()
+                .and_then(|g| g.get_setting("update.skipped_version").ok().flatten());
+            Some((item, st.dark_mode, st.lang.is_en(), st.dpi, skipped))
+        });
+
+        let Some(((interactive, outcome), dark, en, dpi, skipped)) = payload else {
+            return;
+        };
+
+        if interactive {
+            set_status_override(None);
+        }
+
+        match outcome {
+            Ok(wispseek::updater::UpdateCheckOutcome::UpdateAvailable(info)) => {
+                if !interactive && skipped.as_deref() == Some(info.version.as_str()) {
+                    return;
+                }
+                STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        st.available_update = Some(info.clone());
+                    }
+                });
+                InvalidateRect(hwnd, null(), 0);
+                if interactive {
+                    crate::update_ui::show_update_dialog(
+                        hwnd,
+                        info,
+                        env!("CARGO_PKG_VERSION"),
+                        current_exe_dir(),
+                        dark,
+                        en,
+                        dpi,
+                    );
+                }
+            }
+            Ok(wispseek::updater::UpdateCheckOutcome::UpToDate { current, .. }) => {
+                STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        st.available_update = None;
+                    }
+                });
+                InvalidateRect(hwnd, null(), 0);
+                if interactive {
+                    let title = if en {
+                        "WispSeek Up to Date"
+                    } else {
+                        "检查更新"
+                    };
+                    let body = if en {
+                        format!("You are already running the latest version: WispSeek v{current}.")
+                    } else {
+                        format!("当前已是最新版本：WispSeek 轻觅 v{current}。")
+                    };
+                    MessageBoxW(
+                        hwnd,
+                        to_wide(&body).as_ptr(),
+                        to_wide(title).as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+            }
+            Err(err) => {
+                if interactive {
+                    let title = if en {
+                        "Update Check Failed"
+                    } else {
+                        "检查更新失败"
+                    };
+                    let body = if en {
+                        format!("{err}\n\nOpen the GitHub Releases page in your browser instead?")
+                    } else {
+                        format!("{err}\n\n是否直接在浏览器中打开 GitHub Releases 页面手动查看？")
+                    };
+                    let ans = MessageBoxW(
+                        hwnd,
+                        to_wide(&body).as_ptr(),
+                        to_wide(title).as_ptr(),
+                        MB_YESNO | MB_ICONWARNING,
+                    );
+                    if ans == IDYES {
+                        crate::update_ui::open_url_in_browser(wispseek::updater::RELEASES_PAGE_URL);
+                    }
+                }
+            }
+        }
+    }
+
     unsafe fn show_tray_menu(hwnd: HWND) {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -9902,6 +10250,17 @@ mod win_gui {
             .as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TRAY_CHECK_UPDATE,
+            to_wide(if en {
+                "Check for updates..."
+            } else {
+                "检查更新..."
+            })
+            .as_ptr(),
+        );
         AppendMenuW(
             menu,
             MF_STRING,
@@ -10019,19 +10378,30 @@ mod win_gui {
                 0
             }
             WM_SETCURSOR => {
-                let split_axis = STATE.with(|c| {
+                let cursor_kind = STATE.with(|c| {
                     let Ok(b) = c.try_borrow() else {
                         return 0u8;
                     };
                     let Some(st) = b.as_ref() else {
                         return 0u8;
                     };
-                    if st.hits.is_empty() {
-                        return 0u8;
-                    }
                     let mut pt: POINT = zeroed();
                     GetCursorPos(&mut pt);
                     ScreenToClient(hwnd, &mut pt);
+                    if st.available_update.is_some() {
+                        let pr = st.rc_update_pill.get();
+                        if pr.right > pr.left
+                            && pt.x >= pr.left
+                            && pt.x <= pr.right
+                            && pt.y >= pr.top
+                            && pt.y <= pr.bottom
+                        {
+                            return 3u8; // Clickable update badge -> IDC_HAND
+                        }
+                    }
+                    if st.hits.is_empty() {
+                        return 0u8;
+                    }
                     if st.splitter_x > 0
                         && (st.rc_filter_rail.bottom..=st.footer_y).contains(&pt.y)
                         && (st.splitter_x - 3..=st.splitter_x + 10).contains(&pt.x)
@@ -10045,11 +10415,14 @@ mod win_gui {
                         0u8
                     }
                 });
-                if split_axis == 1 {
+                if cursor_kind == 1 {
                     SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
                     1
-                } else if split_axis == 2 {
+                } else if cursor_kind == 2 {
                     SetCursor(LoadCursorW(null_mut(), IDC_SIZENS));
+                    1
+                } else if cursor_kind == 3 {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                     1
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -10058,6 +10431,25 @@ mod win_gui {
             WM_LBUTTONDOWN => {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let hit_update_pill = STATE.with(|c| {
+                    let b = c.borrow();
+                    let Some(st) = b.as_ref() else {
+                        return false;
+                    };
+                    if st.available_update.is_none() {
+                        return false;
+                    }
+                    let pr = st.rc_update_pill.get();
+                    pr.right > pr.left
+                        && x >= pr.left
+                        && x <= pr.right
+                        && y >= pr.top
+                        && y <= pr.bottom
+                });
+                if hit_update_pill {
+                    trigger_update_check(true);
+                    return 0;
+                }
                 let hit_split = STATE.with(|c| {
                     let mut b = c.borrow_mut();
                     let Some(st) = b.as_mut() else {
@@ -10220,6 +10612,29 @@ mod win_gui {
                     set_status_override(Some(msg));
                 }
                 InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_UPDATE_CHECK_DONE => {
+                handle_update_check_done(hwnd);
+                0
+            }
+            crate::update_ui::WM_UPD_SKIP_VERSION => {
+                if let Some(ver) = crate::update_ui::take_skipped_version() {
+                    STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            if let Ok(mut g) = st.store.lock() {
+                                let _ = g.set_setting("update.skipped_version", &ver);
+                            }
+                            st.available_update = None;
+                        }
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            crate::update_ui::WM_UPD_QUIT_FOR_APPLY => {
+                save_window_layout(hwnd);
+                DestroyWindow(hwnd);
                 0
             }
             WM_SEMANTIC_READY => {
@@ -10461,6 +10876,10 @@ mod win_gui {
                         apply_language(hwnd, next_lang, true);
                     }
                     ID_BTN_ISSUES => show_issue_files_report(),
+                    ID_BTN_CHECK_UPDATE | ID_TRAY_CHECK_UPDATE => {
+                        ShowWindow(hwnd, SW_RESTORE);
+                        trigger_update_check(true);
+                    }
                     ID_BTN_EXPORT_CSV => export_hits_to_csv(hwnd),
                     ID_BTN_MATCH_LIST => show_match_list_menu(hwnd),
                     ID_BTN_PREV_MATCH => jump_preview_match(false),

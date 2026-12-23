@@ -67,3 +67,13 @@ Filename: "taskkill.exe"; Parameters: "/F /IM wispseek.exe"; Flags: runhidden; R
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\WispSeek"
 Type: filesandordirs; Name: "{app}"
+
+[Run]
+Filename: "{app}\{#AppExeGui}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeGui}"; Parameters: "--cleanup-old"; Flags: nowait runasoriginaluser; Check: IsAutoUpdateMode
+
+[Code]
+function IsAutoUpdateMode: Boolean;
+begin
+  Result := ExpandConstant('{param:WISPSEEK_AUTOUPDATE|0}') = '1';
+end;
