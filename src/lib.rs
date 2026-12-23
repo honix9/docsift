@@ -1,6 +1,7 @@
 //! Core library for WispSeek, a lightweight local full-text search engine.
 
 pub mod api;
+pub mod cjk_seg;
 pub mod cli;
 pub mod disks;
 pub mod errkind;

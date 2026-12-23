@@ -29,6 +29,7 @@ pub const fn usage_text() -> &'static str {
         "  config   Export or import readable JSON configuration (roots/exclusions/settings)\n",
         "  reset    One-click clear of all indexed entries while keeping settings\n",
         "  optimize Compact FTS5 inverted index segments and VACUUM SQLite database\n",
+        "  embed    Build or refresh persistent local document vectors (loopback server)\n",
         "  doctor   Run self-diagnostics on runtime capabilities and SQLite index health\n",
         "  direct   Zero-write streaming text search over a directory (no index DB)\n",
         "  bench    Generate synthetic corpus and benchmark write/query latency\n",
@@ -64,6 +65,7 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
         "config" => run_config(&args[1..], stdout, stderr),
         "reset" => run_reset(&args[1..], stdout, stderr),
         "optimize" => run_optimize(&args[1..], stdout, stderr),
+        "embed" => run_embed(&args[1..], stdout, stderr),
         "doctor" => run_doctor(&args[1..], stdout, stderr),
         "direct" => run_direct(&args[1..], stdout, stderr),
         "bench" => run_bench(&args[1..], stdout, stderr),
@@ -73,6 +75,77 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
             let _ = writeln!(stderr, "unknown command \"{unknown}\"\n");
             let _ = stderr.write_all(usage_text().as_bytes());
             2
+        }
+    }
+}
+
+fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let mut db = if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local).join("WispSeek").join("index.db")
+    } else {
+        PathBuf::from("wispseek.db")
+    };
+    let mut endpoint_opt: Option<String> = None;
+    let mut model_opt: Option<String> = None;
+    let mut max_docs: usize = 2000;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_ref() {
+            "--db" if i + 1 < args.len() => {
+                db = PathBuf::from(args[i + 1].as_ref());
+                i += 2;
+            }
+            "--endpoint" if i + 1 < args.len() => {
+                endpoint_opt = Some(args[i + 1].as_ref().to_string());
+                i += 2;
+            }
+            "--model" if i + 1 < args.len() => {
+                model_opt = Some(args[i + 1].as_ref().to_string());
+                i += 2;
+            }
+            "--limit" if i + 1 < args.len() => {
+                max_docs = args[i + 1].as_ref().parse::<usize>().unwrap_or(2000);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut store = match Store::open(&db) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = writeln!(stderr, "open db failed: {err}");
+            return 1;
+        }
+    };
+    if let Some(ref ep) = endpoint_opt {
+        let mdl = model_opt.as_deref().unwrap_or("bge-m3");
+        if let Err(err) = store.set_semantic_config(ep, mdl) {
+            let _ = writeln!(stderr, "invalid loopback semantic config: {err}");
+            return 2;
+        }
+    }
+    let Some(cfg) = store.semantic_config() else {
+        let _ = writeln!(
+            stderr,
+            "no local semantic endpoint configured; pass --endpoint http://127.0.0.1:11434 --model bge-m3"
+        );
+        return 2;
+    };
+
+    match store.build_vectors(&cfg, max_docs, None, None) {
+        Ok(stats) => {
+            let _ = writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string_pretty(&stats).unwrap_or_default()
+            );
+            0
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "build vectors failed: {err}");
+            1
         }
     }
 }

@@ -46,9 +46,13 @@ pub struct Palette {
     pub accent_btn_down: u32,
     pub accent_ink: u32,
     pub accent_soft: u32,
-    // Search hit highlighter (optical loupe amber)
+    // Search hit highlighter (5-color multi-keyword optical palette)
+    #[allow(dead_code)]
     pub highlight_bg: u32,
+    #[allow(dead_code)]
     pub highlight_ink: u32,
+    pub highlight_palette: [(u32, u32); 5],
+    pub highlight_pdf_rgb: [(u8, u8, u8); 5],
     // Telemetry & destructive accents
     pub status_ok: u32,
     pub status_warn: u32,
@@ -87,6 +91,20 @@ pub const LIGHT: Palette = Palette {
 
     highlight_bg: rgb(253, 230, 138), // #FDE68A optical yellow highlighter
     highlight_ink: rgb(22, 27, 34),
+    highlight_palette: [
+        (rgb(253, 230, 138), rgb(22, 27, 34)),  // 0: Warm Amber
+        (rgb(186, 230, 253), rgb(12, 74, 110)), // 1: Soft Cyan
+        (rgb(187, 247, 208), rgb(20, 83, 45)),  // 2: Soft Mint
+        (rgb(254, 205, 211), rgb(136, 19, 55)), // 3: Soft Rose
+        (rgb(221, 214, 254), rgb(76, 29, 149)), // 4: Soft Lavender
+    ],
+    highlight_pdf_rgb: [
+        (250, 204, 21),  // Warm Amber
+        (56, 189, 248),  // Soft Cyan
+        (74, 222, 128),  // Soft Mint
+        (251, 113, 133), // Soft Rose
+        (167, 139, 250), // Soft Lavender
+    ],
 
     status_ok: rgb(21, 128, 61),    // #15803D live monitor dot
     status_warn: rgb(180, 83, 9),   // #B45309 paused / scanning dot
@@ -125,6 +143,20 @@ pub const DARK: Palette = Palette {
 
     highlight_bg: rgb(112, 72, 12),    // #70480C darkroom amber loupe
     highlight_ink: rgb(254, 243, 199), // #FEF3C7
+    highlight_palette: [
+        (rgb(112, 72, 12), rgb(254, 243, 199)), // 0: Darkroom Amber
+        (rgb(12, 74, 110), rgb(224, 242, 254)), // 1: Deep Cyan
+        (rgb(20, 83, 45), rgb(220, 252, 231)),  // 2: Deep Mint
+        (rgb(136, 19, 55), rgb(255, 228, 230)), // 3: Deep Rose
+        (rgb(76, 29, 149), rgb(237, 233, 254)), // 4: Deep Lavender
+    ],
+    highlight_pdf_rgb: [
+        (250, 204, 21),
+        (56, 189, 248),
+        (74, 222, 128),
+        (251, 113, 133),
+        (167, 139, 250),
+    ],
 
     status_ok: rgb(52, 211, 153),   // #34D399
     status_warn: rgb(251, 191, 36), // #FBBF24
@@ -138,6 +170,18 @@ pub fn palette(dark: bool) -> &'static Palette {
         &DARK
     } else {
         &LIGHT
+    }
+}
+
+impl Palette {
+    /// Returns `(background_colorref, foreground_colorref)` for the N-th distinct query term.
+    pub fn highlight_slot(&self, term_idx: usize) -> (u32, u32) {
+        self.highlight_palette[term_idx % self.highlight_palette.len()]
+    }
+
+    /// Returns `(r, g, b)` for PDF visual page bounding-box highlights for the N-th query term.
+    pub fn pdf_highlight_rgb(&self, term_idx: usize) -> (u8, u8, u8) {
+        self.highlight_pdf_rgb[term_idx % self.highlight_pdf_rgb.len()]
     }
 }
 

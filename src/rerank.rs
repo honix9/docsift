@@ -104,42 +104,63 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Reranks top BM25 `hits` using Reciprocal Rank Fusion (RRF) over embeddings returned by a
-/// local loopback Ollama (`/api/embed`) or OpenAI-compatible (`/v1/embeddings`) server.
-///
-/// Returns `Ok(reranked)` on success or `Err(reason)` if the local endpoint is unreachable or invalid.
-pub fn rerank_hits_rrf(
-    query: &str,
-    hits: &[SearchHit],
+/// Normalizes a float vector in-place to unit L2 norm so dot product equals cosine similarity.
+pub fn l2_normalize(v: &mut [f32]) {
+    let norm_sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    let norm = norm_sq.sqrt();
+    if norm > f64::EPSILON {
+        let inv = (1.0 / norm) as f32;
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+/// Serializes an `f32` vector into compact little-endian bytes for SQLite `BLOB` persistence.
+pub fn encode_f32_le(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+/// Computes zero-allocation dot product between an L2-normalized query vector and a stored
+/// little-endian `f32` BLOB from SQLite (`doc_vectors.vec`).
+pub fn dot_product_f32_bytes(query_norm: &[f32], blob: &[u8]) -> f32 {
+    if query_norm.is_empty() || blob.len() != query_norm.len() * 4 {
+        return 0.0;
+    }
+    let mut acc = 0.0f64;
+    let (chunks, _) = blob.as_chunks::<4>();
+    for (&q, &chunk) in query_norm.iter().zip(chunks) {
+        let val = f32::from_le_bytes(chunk);
+        acc += f64::from(q) * f64::from(val);
+    }
+    acc as f32
+}
+
+/// Embeds one or more text strings via a strictly loopback-only local embedding server
+/// (Ollama `/api/embed` or OpenAI-compatible `/v1/embeddings`).
+pub fn embed_texts_with_timeout(
+    inputs: &[String],
     cfg: &SemanticConfig,
-) -> Result<Vec<SearchHit>, String> {
-    if hits.len() <= 1 {
-        return Ok(hits.to_vec());
+    timeout: Duration,
+) -> Result<Vec<Vec<f32>>, String> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
     }
     let (host_header, addr, req_path) = parse_loopback_endpoint(&cfg.endpoint)?;
-
-    let rerank_n = hits.len().min(MAX_RERANK_CANDIDATES);
-    let mut inputs: Vec<String> = Vec::with_capacity(rerank_n + 1);
-    inputs.push(query.trim().to_string());
-    for h in &hits[..rerank_n] {
-        let fname = std::path::Path::new(&h.path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&h.path);
-        let snip: String = h.snippet.chars().take(300).collect();
-        inputs.push(format!("{fname}\n{snip}"));
-    }
-
     let payload = json!({
         "model": cfg.model,
         "input": inputs,
     })
     .to_string();
 
-    let mut stream = TcpStream::connect_timeout(&addr, RERANK_TIMEOUT)
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("connect local semantic server failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(RERANK_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(RERANK_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
     let http_req = format!(
         "POST {req_path} HTTP/1.1\r\n\
@@ -156,7 +177,7 @@ pub fn rerank_hits_rrf(
 
     let mut raw_resp = Vec::new();
     stream
-        .take(8 * 1024 * 1024)
+        .take(16 * 1024 * 1024)
         .read_to_end(&mut raw_resp)
         .map_err(|e| format!("read semantic response failed: {e}"))?;
 
@@ -164,13 +185,96 @@ pub fn rerank_hits_rrf(
     let parsed: Value =
         serde_json::from_slice(body).map_err(|e| format!("invalid semantic JSON: {e}"))?;
     let vectors = extract_embedding_vectors(&parsed)?;
-    if vectors.len() != rerank_n + 1 {
+    if vectors.len() != inputs.len() {
         return Err(format!(
             "semantic server returned {} vectors, expected {}",
             vectors.len(),
-            rerank_n + 1
+            inputs.len()
         ));
     }
+    Ok(vectors)
+}
+
+/// Embeds texts using the default interactive timeout (3s).
+pub fn embed_texts(inputs: &[String], cfg: &SemanticConfig) -> Result<Vec<Vec<f32>>, String> {
+    embed_texts_with_timeout(inputs, cfg, RERANK_TIMEOUT)
+}
+
+/// Probes a strictly loopback-only local embedding server (Ollama `/api/tags` or OpenAI
+/// `/v1/models`) and returns the list of discovered local model names.
+pub fn probe_local_endpoint(url: &str) -> Result<Vec<String>, String> {
+    let (host_header, addr, _req_path) = parse_loopback_endpoint(url)?;
+    for probe_path in ["/api/tags", "/v1/models"] {
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+            return Err(format!(
+                "无法连接本地服务 {host_header}（请确认 Ollama / llama.cpp 已启动）"
+            ));
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let req = format!(
+            "GET {probe_path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
+        }
+        let mut raw = Vec::new();
+        if stream.take(2 * 1024 * 1024).read_to_end(&mut raw).is_err() {
+            continue;
+        }
+        let Ok(body) = extract_http_body(&raw) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            continue;
+        };
+        let mut models = Vec::new();
+        if let Some(arr) = val.get("models").and_then(Value::as_array) {
+            for m in arr {
+                if let Some(name) = m.get("name").and_then(Value::as_str) {
+                    models.push(name.to_string());
+                }
+            }
+            return Ok(models);
+        }
+        if let Some(arr) = val.get("data").and_then(Value::as_array) {
+            for m in arr {
+                if let Some(id) = m.get("id").and_then(Value::as_str) {
+                    models.push(id.to_string());
+                }
+            }
+            return Ok(models);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Reranks top BM25 `hits` using Reciprocal Rank Fusion (RRF) over embeddings returned by a
+/// local loopback Ollama (`/api/embed`) or OpenAI-compatible (`/v1/embeddings`) server.
+///
+/// Returns `Ok(reranked)` on success or `Err(reason)` if the local endpoint is unreachable or invalid.
+pub fn rerank_hits_rrf(
+    query: &str,
+    hits: &[SearchHit],
+    cfg: &SemanticConfig,
+) -> Result<Vec<SearchHit>, String> {
+    if hits.len() <= 1 {
+        return Ok(hits.to_vec());
+    }
+
+    let rerank_n = hits.len().min(MAX_RERANK_CANDIDATES);
+    let mut inputs: Vec<String> = Vec::with_capacity(rerank_n + 1);
+    inputs.push(query.trim().to_string());
+    for h in &hits[..rerank_n] {
+        let fname = std::path::Path::new(&h.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&h.path);
+        let snip: String = h.snippet.chars().take(300).collect();
+        inputs.push(format!("{fname}\n{snip}"));
+    }
+
+    let vectors = embed_texts(&inputs, cfg)?;
 
     let q_vec = &vectors[0];
     let mut sem_scores: Vec<(usize, f32)> = (0..rerank_n)

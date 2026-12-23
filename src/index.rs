@@ -11,12 +11,16 @@ use regex::RegexBuilder;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::cjk_seg::{classify_cjk_match, is_boundary_checkable_cjk_term, CjkMatchKind};
 use crate::errkind::{AppError, ErrorKind};
 use crate::extractor::{extract_text_file, route_extractor, ExtractorKind, DEFAULT_MAX_BYTES};
 use crate::media::ImageMetadata;
 use crate::power::{query_power_state, HEAVY_FILE_THRESHOLD_BYTES};
 use crate::query::{compile_query, extract_inline_modifiers, QueryError};
-use crate::rerank::{parse_loopback_endpoint, rerank_hits_rrf, SemanticConfig};
+use crate::rerank::{
+    dot_product_f32_bytes, embed_texts, embed_texts_with_timeout, encode_f32_le, l2_normalize,
+    parse_loopback_endpoint, rerank_hits_rrf, SemanticConfig,
+};
 use crate::scanner::{scan_roots_with_control, ScanConfig, ScannedFile};
 use crate::subproc::{
     current_worker_executable, run_subprocess_extract, ArchiveEntry, DEFAULT_SUBPROC_TIMEOUT,
@@ -124,6 +128,17 @@ CREATE TABLE IF NOT EXISTS saved_views(
   regex_mode INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS doc_vectors(
+  file_id INTEGER NOT NULL,
+  chunk_idx INTEGER NOT NULL DEFAULT 0,
+  model TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  mtime REAL NOT NULL DEFAULT 0,
+  vec BLOB NOT NULL,
+  PRIMARY KEY(file_id, chunk_idx, model)
+);
+CREATE INDEX IF NOT EXISTS idx_doc_vectors_model ON doc_vectors(model);
 "#;
 
 /// Feature toggles controlling which format categories are enabled during indexing.
@@ -474,6 +489,29 @@ enum DocOutcome {
     },
 }
 
+/// Summary returned after building or updating the local persistent vector index (`doc_vectors`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct VectorBuildStats {
+    /// Total eligible indexed documents inspected.
+    pub candidates: usize,
+    /// Documents newly embedded and persisted into `doc_vectors`.
+    pub embedded: usize,
+    /// Documents already up to date for the configured model + mtime.
+    pub skipped_up_to_date: usize,
+    /// Documents skipped or failed (empty content or local server error).
+    pub failed: usize,
+    /// True if stopped early via cancel token.
+    pub cancelled: bool,
+}
+
+/// Live progress snapshot emitted while building local persistent document vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorBuildProgress {
+    pub done: usize,
+    pub total: usize,
+    pub embedded: usize,
+}
+
 /// Wrapper around a SQLite connection backing full-text search and persisted local config.
 pub struct Store {
     conn: Connection,
@@ -482,6 +520,7 @@ pub struct Store {
     min_image_bytes: u64,
     fast_hash_enabled: bool,
     index_all_filenames: bool,
+    cjk_boundary_filter: bool,
     enabled_formats: EnabledFormats,
     scan_config: ScanConfig,
     tokenizer_mismatch: bool,
@@ -556,6 +595,7 @@ impl Store {
             min_image_bytes: DEFAULT_MIN_IMAGE_BYTES,
             fast_hash_enabled: false,
             index_all_filenames: true,
+            cjk_boundary_filter: true,
             enabled_formats: EnabledFormats::default(),
             scan_config: ScanConfig::default(),
             tokenizer_mismatch,
@@ -610,6 +650,7 @@ impl Store {
         };
         self.fast_hash_enabled = parse_bool("fast_hash", false);
         self.index_all_filenames = parse_bool("index_all_filenames", true);
+        self.cjk_boundary_filter = parse_bool("cjk_boundary_filter", true);
         if let Some(v) = settings
             .get("max_bytes")
             .and_then(|s| s.parse::<usize>().ok())
@@ -841,8 +882,10 @@ impl Store {
         let tx = self.conn.transaction().map_err(|err| {
             AppError::with_source(ErrorKind::Internal, "begin reset transaction", err)
         })?;
-        tx.execute_batch("DELETE FROM docs; DELETE FROM media_meta; DELETE FROM files;")
-            .map_err(|err| AppError::with_source(ErrorKind::Internal, "clear index tables", err))?;
+        tx.execute_batch(
+            "DELETE FROM docs; DELETE FROM media_meta; DELETE FROM doc_vectors; DELETE FROM files;",
+        )
+        .map_err(|err| AppError::with_source(ErrorKind::Internal, "clear index tables", err))?;
         tx.commit().map_err(|err| {
             AppError::with_source(ErrorKind::Internal, "commit reset transaction", err)
         })?;
@@ -967,6 +1010,280 @@ impl Store {
             endpoint: trimmed.to_string(),
             model,
         })
+    }
+
+    /// Enables or disables on-demand Chinese word-boundary precision filtering (reduces bigram glue false hits).
+    pub fn set_cjk_boundary_filter(&mut self, enabled: bool) -> Result<(), AppError> {
+        self.cjk_boundary_filter = enabled;
+        self.set_setting("cjk_boundary_filter", if enabled { "1" } else { "0" })
+    }
+
+    /// Returns whether Chinese word-boundary precision filtering is enabled.
+    pub fn cjk_boundary_filter(&self) -> bool {
+        self.cjk_boundary_filter
+    }
+
+    /// Returns `(vectorized_docs, total_fulltext_docs)` for the given model (or active configured model).
+    pub fn vector_stats(&self, model: Option<&str>) -> Result<(usize, usize), AppError> {
+        let total_indexed: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE status = ?1",
+                [STATUS_OK],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let eff_model = model
+            .map(str::to_string)
+            .or_else(|| self.semantic_config().map(|c| c.model));
+        let vec_count: i64 = if let Some(m) = eff_model {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT file_id) FROM doc_vectors WHERE model = ?1",
+                    [m],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        } else {
+            self.conn
+                .query_row("SELECT COUNT(DISTINCT file_id) FROM doc_vectors", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(0)
+        };
+        Ok((vec_count.max(0) as usize, total_indexed.max(0) as usize))
+    }
+
+    /// Stores or updates a normalized embedding vector in the persistent `doc_vectors` SQLite table.
+    pub fn upsert_doc_vector(
+        &mut self,
+        file_id: i64,
+        chunk_idx: i32,
+        model: &str,
+        mtime: f64,
+        vec: &[f32],
+    ) -> Result<(), AppError> {
+        if vec.is_empty() {
+            return Ok(());
+        }
+        let mut norm_vec = vec.to_vec();
+        l2_normalize(&mut norm_vec);
+        let blob = encode_f32_le(&norm_vec);
+        self.conn
+            .execute(
+                "INSERT INTO doc_vectors(file_id, chunk_idx, model, dim, mtime, vec) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(file_id, chunk_idx, model) DO UPDATE SET \
+                 dim=excluded.dim, mtime=excluded.mtime, vec=excluded.vec",
+                params![
+                    file_id,
+                    chunk_idx,
+                    model,
+                    norm_vec.len() as i64,
+                    mtime,
+                    blob
+                ],
+            )
+            .map_err(|err| AppError::with_source(ErrorKind::Internal, "upsert doc vector", err))?;
+        Ok(())
+    }
+
+    /// Incrementally builds or refreshes persistent local document vectors in `doc_vectors`
+    /// using the strictly loopback-only local embedding server (`cfg`).
+    pub fn build_vectors(
+        &mut self,
+        cfg: &SemanticConfig,
+        max_docs: usize,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: Option<&mut dyn FnMut(VectorBuildProgress)>,
+    ) -> Result<VectorBuildStats, AppError> {
+        parse_loopback_endpoint(&cfg.endpoint)
+            .map_err(|msg| AppError::new(ErrorKind::Internal, msg))?;
+
+        let cap = if max_docs == 0 { 5000 } else { max_docs };
+        let mut candidates: Vec<(i64, String, f64)> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT f.id, f.path, f.mtime FROM files f \
+                     LEFT JOIN doc_vectors dv ON dv.file_id = f.id AND dv.chunk_idx = 0 AND dv.model = ?1 \
+                     WHERE f.status = ?2 AND (dv.file_id IS NULL OR ABS(dv.mtime - f.mtime) > 0.001) \
+                     ORDER BY f.mtime DESC LIMIT ?3",
+                )
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "query vector candidates", err)
+                })?;
+            let rows = stmt
+                .query_map(params![&cfg.model, STATUS_OK, cap as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                })
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "map vector candidates", err)
+                })?;
+            for r in rows.flatten() {
+                candidates.push(r);
+            }
+        }
+
+        let total_ok: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE status = ?1",
+                [STATUS_OK],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut stats = VectorBuildStats {
+            candidates: candidates.len(),
+            skipped_up_to_date: (total_ok.max(0) as usize).saturating_sub(candidates.len()),
+            ..VectorBuildStats::default()
+        };
+
+        let total = candidates.len();
+        let mut done = 0usize;
+        const EMBED_BATCH: usize = 16;
+
+        for batch in candidates.chunks(EMBED_BATCH) {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                stats.cancelled = true;
+                break;
+            }
+
+            let mut ready: Vec<(i64, f64, String)> = Vec::with_capacity(batch.len());
+            for (id, path_str, mtime) in batch {
+                let p = Path::new(path_str);
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or(path_str);
+                let excerpt =
+                    read_excerpt_for_embedding(p, self.worker_exe.as_deref(), self.subproc_timeout);
+                let (clean_excerpt, _) = crate::secrets::redact_secrets(&excerpt);
+                let payload_text = if clean_excerpt.trim().is_empty() {
+                    fname.to_string()
+                } else {
+                    format!("{fname}\n{}", clean_excerpt.trim())
+                };
+                ready.push((*id, *mtime, payload_text));
+            }
+
+            let inputs: Vec<String> = ready.iter().map(|(_, _, t)| t.clone()).collect();
+            match embed_texts_with_timeout(&inputs, cfg, std::time::Duration::from_secs(20)) {
+                Ok(vecs) => {
+                    for ((id, mtime, _), vec) in ready.iter().zip(vecs) {
+                        if self
+                            .upsert_doc_vector(*id, 0, &cfg.model, *mtime, &vec)
+                            .is_ok()
+                        {
+                            stats.embedded += 1;
+                        } else {
+                            stats.failed += 1;
+                        }
+                    }
+                }
+                Err(_) => {
+                    stats.failed += ready.len();
+                }
+            }
+
+            done += batch.len();
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(VectorBuildProgress {
+                    done,
+                    total,
+                    embedded: stats.embedded,
+                });
+            }
+        }
+
+        Ok(stats)
+    }
+
+    /// Streams persisted `doc_vectors` rows matching `cfg.model` and active `filter` from SQLite
+    /// (zero resident vector cache) and returns top-K `(file_id, path, cosine_sim)` matches.
+    fn search_persistent_vectors(
+        &self,
+        query: &str,
+        cfg: &SemanticConfig,
+        filter: &SearchFilter,
+        top_k: usize,
+    ) -> Result<Vec<(i64, String, f32)>, String> {
+        let mut q_vecs = embed_texts(&[query.trim().to_string()], cfg)?;
+        let Some(mut q_vec) = q_vecs.pop() else {
+            return Ok(Vec::new());
+        };
+        l2_normalize(&mut q_vec);
+
+        let mut clauses: Vec<String> = vec![
+            "dv.model = ?".to_string(),
+            "dv.dim = ?".to_string(),
+            "f.status = ?".to_string(),
+        ];
+        let mut params_vec: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(cfg.model.clone()),
+            rusqlite::types::Value::Integer(q_vec.len() as i64),
+            rusqlite::types::Value::Integer(STATUS_OK),
+        ];
+
+        if let Some(ref grp) = filter.ext_group {
+            match grp.as_str() {
+                "docs" => clauses.push("f.ext_group IN ('office', 'pdf')".to_string()),
+                "text" | "office" | "pdf" | "archive" | "image" => {
+                    clauses.push("f.ext_group = ?".to_string());
+                    params_vec.push(rusqlite::types::Value::Text(grp.clone()));
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref sub) = filter.path_contains {
+            let t = sub.trim().to_lowercase();
+            if !t.is_empty() {
+                clauses.push("INSTR(LOWER(f.path), ?) > 0".to_string());
+                params_vec.push(rusqlite::types::Value::Text(t));
+            }
+        }
+        if let Some(min_mt) = filter.min_mtime {
+            clauses.push("f.mtime >= ?".to_string());
+            params_vec.push(rusqlite::types::Value::Real(min_mt));
+        }
+        if let Some(max_mt) = filter.max_mtime {
+            clauses.push("f.mtime <= ?".to_string());
+            params_vec.push(rusqlite::types::Value::Real(max_mt));
+        }
+
+        let sql = format!(
+            "SELECT f.id, f.path, dv.vec FROM doc_vectors dv \
+             JOIN files f ON f.id = dv.file_id \
+             WHERE {}",
+            clauses.join(" AND ")
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare vector scan failed: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(params_vec.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(|e| format!("run vector scan failed: {e}"))?;
+
+        let mut scored: Vec<(i64, String, f32)> = Vec::new();
+        for row in rows.flatten() {
+            let (id, path, blob) = row;
+            let sim = dot_product_f32_bytes(&q_vec, &blob);
+            if sim >= 0.28 {
+                scored.push((id, path, sim));
+            }
+        }
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2));
+        scored.truncate(top_k);
+        Ok(scored)
     }
 
     /// Configures (or clears if `endpoint` is empty) the optional strictly loopback-only local semantic reranker.
@@ -1715,19 +2032,158 @@ impl Store {
             });
         }
 
-        if eff_filter.semantic_rerank
-            && matches!(eff_filter.sort_by, SortOrder::Relevance)
-            && hits.len() > 1
+        // Stage 2: On-demand zero-idle-RAM Chinese word-boundary precision scoring & glue filtering
+        let cjk_terms: Vec<&str> = highlight_terms
+            .iter()
+            .map(|t| t.trim_end_matches('*'))
+            .filter(|t| is_boundary_checkable_cjk_term(t))
+            .collect();
+        let mut filtered_out = 0usize;
+        if !cjk_terms.is_empty() && !eff_filter.name_only {
+            let mut refined: Vec<SearchHit> = Vec::with_capacity(hits.len());
+            for mut hit in hits {
+                let fname = Path::new(&hit.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&hit.path);
+                let mut any_exact = false;
+                let mut all_cross_boundary = true;
+                let mut saw_checked_term = false;
+                for &term in &cjk_terms {
+                    let k_name = classify_cjk_match(term, fname);
+                    let k_snip = classify_cjk_match(term, &hit.snippet);
+                    if k_name == CjkMatchKind::ExactWord || k_snip == CjkMatchKind::ExactWord {
+                        any_exact = true;
+                        all_cross_boundary = false;
+                        saw_checked_term = true;
+                    } else if k_name == CjkMatchKind::CrossBoundary
+                        || k_snip == CjkMatchKind::CrossBoundary
+                    {
+                        saw_checked_term = true;
+                    } else if k_name == CjkMatchKind::Ambiguous || k_snip == CjkMatchKind::Ambiguous
+                    {
+                        all_cross_boundary = false;
+                        saw_checked_term = true;
+                    }
+                }
+                if self.cjk_boundary_filter && saw_checked_term && all_cross_boundary && !any_exact
+                {
+                    filtered_out += 1;
+                    continue;
+                }
+                if matches!(eff_filter.sort_by, SortOrder::Relevance) {
+                    if any_exact {
+                        hit.score -= 1.5;
+                    } else if saw_checked_term && all_cross_boundary {
+                        hit.score += 3.0;
+                    }
+                }
+                refined.push(hit);
+            }
+            if matches!(eff_filter.sort_by, SortOrder::Relevance) {
+                refined.sort_by(|a, b| a.score.total_cmp(&b.score));
+            }
+            hits = refined;
+        }
+
+        // Stage 3: True Hybrid Retrieval (BM25 + Persistent Local SQLite Vector Recall + RRF Fusion)
+        let mut adj_total = (total.max(0) as usize).saturating_sub(filtered_out);
+        if matches!(eff_filter.sort_by, SortOrder::Relevance)
+            && offset == 0
+            && !eff_filter.name_only
+            && !effective_query.trim().is_empty()
         {
             if let Some(sem_cfg) = self.semantic_config() {
-                if let Ok(reranked) = rerank_hits_rrf(query, &hits, &sem_cfg) {
-                    hits = reranked;
+                let has_persisted_vecs = self
+                    .vector_stats(Some(&sem_cfg.model))
+                    .map(|(v, _)| v > 0)
+                    .unwrap_or(false);
+
+                if has_persisted_vecs {
+                    if let Ok(vec_hits) = self.search_persistent_vectors(
+                        effective_query.trim(),
+                        &sem_cfg,
+                        &eff_filter,
+                        30,
+                    ) {
+                        if !vec_hits.is_empty() {
+                            const RRF_K: f64 = 60.0;
+                            let mut rrf_scores: HashMap<i64, f64> = HashMap::new();
+                            let mut by_id: HashMap<i64, SearchHit> = HashMap::new();
+
+                            for (rank, h) in hits.into_iter().enumerate() {
+                                *rrf_scores.entry(h.id).or_insert(0.0) +=
+                                    1.0 / (RRF_K + (rank + 1) as f64);
+                                by_id.insert(h.id, h);
+                            }
+
+                            let mut newly_recalled = 0usize;
+                            for (rank, (vid, vpath, _sim)) in vec_hits.into_iter().enumerate() {
+                                *rrf_scores.entry(vid).or_insert(0.0) +=
+                                    1.0 / (RRF_K + (rank + 1) as f64);
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    by_id.entry(vid)
+                                {
+                                    let (size, mtime) = self
+                                        .conn
+                                        .query_row(
+                                            "SELECT size, mtime FROM files WHERE id = ?1",
+                                            [vid],
+                                            |row| {
+                                                Ok((
+                                                    row.get::<_, i64>(0)?.max(0) as u64,
+                                                    row.get::<_, f64>(1)?,
+                                                ))
+                                            },
+                                        )
+                                        .unwrap_or((0, 0.0));
+                                    let excerpt = read_excerpt_for_embedding(
+                                        Path::new(&vpath),
+                                        self.worker_exe.as_deref(),
+                                        self.subproc_timeout,
+                                    );
+                                    let (clean_ex, _) = crate::secrets::redact_secrets(&excerpt);
+                                    let snippet: String =
+                                        clean_ex.trim().chars().take(180).collect();
+                                    let media = self.get_media_meta(vid).ok().flatten();
+                                    e.insert(SearchHit {
+                                        id: vid,
+                                        path: vpath,
+                                        size,
+                                        mtime,
+                                        score: 0.0,
+                                        snippet,
+                                        width: media.as_ref().map(|m| m.width),
+                                        height: media.as_ref().map(|m| m.height),
+                                        taken_at: media.and_then(|m| m.taken_at),
+                                    });
+                                    newly_recalled += 1;
+                                }
+                            }
+
+                            let mut fused: Vec<SearchHit> = by_id
+                                .into_iter()
+                                .map(|(id, mut h)| {
+                                    h.score = -rrf_scores.get(&id).copied().unwrap_or(0.0);
+                                    h
+                                })
+                                .collect();
+                            fused.sort_by(|a, b| a.score.total_cmp(&b.score));
+                            fused.truncate(eff_limit);
+                            adj_total = adj_total.saturating_add(newly_recalled).max(fused.len());
+                            hits = fused;
+                        }
+                    }
+                } else if eff_filter.semantic_rerank && hits.len() > 1 {
+                    if let Ok(reranked) = rerank_hits_rrf(query, &hits, &sem_cfg) {
+                        hits = reranked;
+                    }
                 }
             }
         }
 
         Ok(SearchResult {
-            total: total.max(0) as usize,
+            total: adj_total,
             limit: eff_limit,
             offset,
             hits,
@@ -2741,6 +3197,11 @@ impl Store {
                 .map_err(|err| {
                     AppError::with_source(ErrorKind::Internal, "prepare delete media_meta", err)
                 })?;
+            let mut stmt_del_vec = tx
+                .prepare_cached("DELETE FROM doc_vectors WHERE file_id = ?1")
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "prepare delete doc_vectors", err)
+                })?;
             let mut stmt_del_file = tx
                 .prepare_cached("DELETE FROM files WHERE id = ?1")
                 .map_err(|err| {
@@ -2752,6 +3213,9 @@ impl Store {
                 })?;
                 stmt_del_media.execute([id]).map_err(|err| {
                     AppError::with_source(ErrorKind::Internal, "delete media_meta by id", err)
+                })?;
+                stmt_del_vec.execute([id]).map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "delete doc_vectors by id", err)
                 })?;
                 stmt_del_file.execute([id]).map_err(|err| {
                     AppError::with_source(ErrorKind::Internal, "delete file by id", err)
@@ -3162,6 +3626,51 @@ fn prepare_batch_parallel(
         }
     });
     results
+}
+
+fn read_excerpt_for_embedding(
+    path: &Path,
+    worker_exe: Option<&Path>,
+    subproc_timeout: std::time::Duration,
+) -> String {
+    const EMBED_CHARS: usize = 1600;
+    let path_str = path.to_string_lossy();
+    if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
+        if let Some(exe) = worker_exe {
+            if let Ok(resp) = run_subprocess_extract(
+                exe,
+                Path::new(archive_path),
+                SNIPPET_READ_LIMIT,
+                subproc_timeout,
+            ) {
+                if let Some(found) = resp
+                    .meta
+                    .entries
+                    .into_iter()
+                    .find(|e| e.virtual_path.ends_with(&format!("!/{inner_name}")))
+                {
+                    return found.text.chars().take(EMBED_CHARS).collect();
+                }
+            }
+        }
+        return String::new();
+    }
+    match route_extractor(path) {
+        Some(ExtractorKind::Text) => extract_text_file(path, 32 * 1024)
+            .map(|r| r.text.chars().take(EMBED_CHARS).collect())
+            .unwrap_or_default(),
+        Some(ExtractorKind::Office | ExtractorKind::Pdf | ExtractorKind::Image) => {
+            if let Some(exe) = worker_exe {
+                if let Ok(resp) = run_subprocess_extract(exe, path, 64 * 1024, subproc_timeout) {
+                    if resp.ok {
+                        return resp.text.chars().take(EMBED_CHARS).collect();
+                    }
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
 }
 
 fn read_snippet_on_demand(

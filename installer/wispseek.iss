@@ -2,7 +2,7 @@
 ; Clean per-user/system install with residue-free uninstaller (M6-1).
 
 #define AppName "WispSeek"
-#define AppVersion "0.2.0"
+#define AppVersion "0.3.0"
 #define AppPublisher "WispSeek Open Source"
 #define AppExeGui "wispseek-gui.exe"
 #define AppExeCli "wispseek.exe"

@@ -12,6 +12,8 @@ mod drag;
 #[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
 mod theme;
 
 #[cfg(not(windows))]
@@ -98,7 +100,7 @@ mod win_gui {
         GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW,
         PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-        SetProcessDPIAware, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+        SetProcessDPIAware, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
         TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW,
         CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
         GWLP_WNDPROC, GWL_STYLE, HICON, IDC_ARROW, IDC_HAND, IDC_SIZENS, IDC_SIZEWE,
@@ -119,7 +121,8 @@ mod win_gui {
     use wispseek::power::query_power_state;
     use wispseek::query::{compile_query, extract_inline_modifiers};
     use wispseek::subproc::{
-        current_worker_executable, run_subprocess_extract, DEFAULT_SUBPROC_TIMEOUT,
+        current_worker_executable, format_csv_as_aligned_table, run_subprocess_extract,
+        DEFAULT_SUBPROC_TIMEOUT,
     };
     use wispseek::watcher::{WatchConfig, WatchHandle};
 
@@ -349,6 +352,9 @@ mod win_gui {
     const ID_CTX_COPY_SNIPPET: usize = 224;
     const ID_CTX_OPEN_VSCODE: usize = 225;
     const ID_CTX_BATCH_ARCHIVE: usize = 226;
+    const ID_CTX_COPY_FILE: usize = 227;
+    const ID_CTX_COPY_MD_CITE: usize = 228;
+    const ID_CTX_COPY_FOR_AI: usize = 229;
     const ID_HISTORY_BASE: usize = 250;
     const ID_SYNTAX_BASE: usize = 275;
     const ID_VIEW_ADD: usize = 285;
@@ -376,12 +382,17 @@ mod win_gui {
     const ID_SET_BTN_OPTIMIZE: usize = 318;
     const ID_SET_BTN_ALL_DRIVES: usize = 319;
     const ID_SET_CHK_ALL_NAMES: usize = 320;
+    const ID_SET_CHK_QUICK_LAUNCHER: usize = 321;
+    const ID_SET_CHK_CJK_SEG: usize = 322;
+    const ID_SET_BTN_BUILD_VEC: usize = 323;
     const ID_SET_DRIVE_BASE: usize = 330;
 
     const HOTKEY_ALT_Q: i32 = 1;
     const TIMER_DEBOUNCE: usize = 1;
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const WM_SCAN_DONE: u32 = WM_APP + 2;
+    const WM_VEC_BUILD_DONE: u32 = WM_APP + 8;
+    const CF_HDROP_VAL: u32 = 15;
 
     const PREVIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
     const MAX_GUI_HITS: usize = 10_000;
@@ -397,6 +408,8 @@ mod win_gui {
         chk_ocr: HWND,
         chk_batt_defer: HWND,
         chk_all_names: HWND,
+        chk_quick_launcher: HWND,
+        chk_cjk_seg: HWND,
         edit_excl_dirs: HWND,
         edit_excl_exts: HWND,
         edit_sem_endpoint: HWND,
@@ -497,6 +510,8 @@ mod win_gui {
         current_hit: Option<SearchHit>,
         current_full_text: String,
         current_is_code: bool,
+        current_is_table: bool,
+        preview_font_pt: i32,
         current_pdf_page: i32,
         current_pdf_page_count: i32,
         current_has_visual: bool,
@@ -529,6 +544,8 @@ mod win_gui {
         side_by_side: bool,
         split_x_pct: i32,
         splitter_x: i32,
+        quick_launcher_mode: bool,
+        vec_build_msg: Arc<Mutex<String>>,
         search_focused: bool,
         hovered_ctrl: HWND,
         hovered_row: i32,
@@ -601,7 +618,32 @@ mod win_gui {
     static ORIG_SEARCH_PROC: AtomicUsize = AtomicUsize::new(0);
     static ORIG_LIST_PROC: AtomicUsize = AtomicUsize::new(0);
     static ORIG_BTN_PROC: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_PREVIEW_PROC: AtomicUsize = AtomicUsize::new(0);
     static LOADING_MORE_HITS: AtomicBool = AtomicBool::new(false);
+
+    const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+    const MK_CONTROL_FLAG: usize = 0x0008;
+    const WS_HSCROLL_FLAG: u32 = 0x0010_0000;
+    const SWP_FRAMECHANGED_FLAG: u32 = 0x0020;
+    const SWP_NOMOVE_FLAG: u32 = 0x0002;
+    const SWP_NOSIZE_FLAG: u32 = 0x0001;
+    const SWP_NOZORDER_FLAG: u32 = 0x0004;
+
+    fn is_tabular_path(raw_path: &str) -> bool {
+        let real = raw_path
+            .split_once("!/")
+            .map(|(_, inner)| inner)
+            .unwrap_or(raw_path);
+        let ext = Path::new(real)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        matches!(
+            ext.as_str(),
+            "xlsx" | "xls" | "xlsb" | "xlsm" | "ods" | "et" | "csv" | "tsv"
+        )
+    }
 
     thread_local! {
         static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -864,6 +906,19 @@ mod win_gui {
             .map(|s| s == "1" || s == "true")
             .unwrap_or(false);
         let init_lang = UiLang::parse_or_os(store.get_setting("ui.lang").ok().flatten().as_deref());
+        let init_preview_font_pt = store
+            .get_setting("ui.preview_font_pt")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i32>().ok())
+            .map(|v| v.clamp(8, 28))
+            .unwrap_or(11);
+        let init_quick_launcher = store
+            .get_setting("ui.quick_launcher")
+            .ok()
+            .flatten()
+            .map(|s| s != "0" && s != "false")
+            .unwrap_or(true);
         let (init_indexed, init_docs, init_roots) = store
             .status()
             .map(|s| (s.indexed, s.docs, s.roots.len()))
@@ -1368,6 +1423,12 @@ mod win_gui {
                 EC_LR_MARGINS,
                 ((pm << 16) | pm) as isize,
             );
+            let prev_preview = SetWindowLongPtrW(
+                hwnd_preview,
+                GWLP_WNDPROC,
+                preview_subclass_proc as *const () as usize as isize,
+            );
+            ORIG_PREVIEW_PROC.store(prev_preview as usize, Ordering::Relaxed);
 
             // Optional PDF / Image proof thumbnail
             let hwnd_thumb = CreateWindowExW(
@@ -1495,6 +1556,8 @@ mod win_gui {
                     current_hit: None,
                     current_full_text: String::new(),
                     current_is_code: false,
+                    current_is_table: false,
+                    preview_font_pt: init_preview_font_pt,
                     current_pdf_page: 0,
                     current_pdf_page_count: 0,
                     current_has_visual: false,
@@ -1526,6 +1589,8 @@ mod win_gui {
                     side_by_side: init_side_by_side,
                     split_x_pct: init_split_x_pct,
                     splitter_x: 420,
+                    quick_launcher_mode: init_quick_launcher,
+                    vec_build_msg: Arc::new(Mutex::new(String::new())),
                     search_focused: true,
                     hovered_ctrl: null_mut(),
                     hovered_row: -1,
@@ -2644,29 +2709,44 @@ mod win_gui {
         dpi: i32,
         gdip_ptr: Option<*const Gdip>,
     ) {
-        // Locate earliest case-insensitive match among highlight terms
+        if snippet.is_empty() || rc.right <= rc.left {
+            return;
+        }
+        // Collect non-overlapping multi-keyword spans with each term's color slot (0..5)
         let low = snippet.to_lowercase();
-        let mut best: Option<(usize, usize)> = None;
-        for t in terms {
+        let mut raw_spans: Vec<(usize, usize, usize)> = Vec::new();
+        for (t_idx, t) in terms.iter().enumerate() {
             let needle = t.trim_end_matches('*').to_lowercase();
             if needle.is_empty() {
                 continue;
             }
-            if let Some(pos) = low.find(&needle) {
+            let mut from = 0usize;
+            while let Some(rel) = low[from..].find(&needle) {
+                let pos = from + rel;
                 let end = pos + needle.len();
                 if end <= snippet.len()
                     && snippet.is_char_boundary(pos)
                     && snippet.is_char_boundary(end)
                 {
-                    match best {
-                        Some((bp, _)) if pos >= bp => {}
-                        _ => best = Some((pos, end)),
-                    }
+                    raw_spans.push((pos, end, t_idx));
+                }
+                from = end;
+                if raw_spans.len() >= 12 {
+                    break;
                 }
             }
         }
+        raw_spans.sort_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        let mut last_end = 0usize;
+        for (s, e, c) in raw_spans {
+            if s >= last_end {
+                spans.push((s, e, c));
+                last_end = e;
+            }
+        }
 
-        let Some((ms, me)) = best else {
+        if spans.is_empty() {
             let mut r = *rc;
             SelectObject(hdc, font_body as HGDIOBJ);
             SetTextColor(hdc, pal.ink_secondary);
@@ -2679,108 +2759,106 @@ mod win_gui {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
             return;
-        };
-
-        let prefix = &snippet[..ms];
-        let matched = &snippet[ms..me];
-        let suffix = &snippet[me..];
+        }
 
         let mut cur_x = rc.left;
         let max_x = rc.right;
+        let mut text_pos = 0usize;
 
-        // Prefix
-        if !prefix.is_empty() && cur_x < max_x {
-            SelectObject(hdc, font_body as HGDIOBJ);
-            SetTextColor(hdc, pal.ink_secondary);
-            let wp = to_wide(prefix);
-            let mut calc = RECT {
-                left: cur_x,
-                top: rc.top,
-                right: max_x,
-                bottom: rc.bottom,
-            };
-            DrawTextW(
-                hdc,
-                wp.as_ptr(),
-                (wp.len() - 1) as i32,
-                &mut calc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | 0x0000_0400, // DT_CALCRECT
-            );
-            let avail_w = (max_x - cur_x).max(0);
-            let draw_w = (calc.right - calc.left).min(avail_w);
-            let mut prc = RECT {
-                left: cur_x,
-                top: rc.top,
-                right: cur_x + draw_w,
-                bottom: rc.bottom,
-            };
-            DrawTextW(
-                hdc,
-                wp.as_ptr(),
-                (wp.len() - 1) as i32,
-                &mut prc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            cur_x += draw_w;
-        }
-
-        // Highlighted match span
-        if !matched.is_empty() && cur_x + dip(8, dpi) < max_x {
-            SelectObject(hdc, font_bold as HGDIOBJ);
-            let wm = to_wide(matched);
-            let mut calc = RECT {
-                left: 0,
-                top: rc.top,
-                right: max_x - cur_x,
-                bottom: rc.bottom,
-            };
-            DrawTextW(
-                hdc,
-                wm.as_ptr(),
-                (wm.len() - 1) as i32,
-                &mut calc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | 0x0000_0400,
-            );
-            let mw = (calc.right - calc.left).min(max_x - cur_x - dip(4, dpi));
-            let pad_h = dip(3, dpi);
-            let pill_h = (rc.bottom - rc.top - dip(1, dpi)).clamp(dip(14, dpi), dip(20, dpi));
-            let pill_y = rc.top + ((rc.bottom - rc.top) - pill_h) / 2;
-            let pill_rc = RECT {
-                left: cur_x,
-                top: pill_y,
-                right: (cur_x + mw + pad_h * 2).min(max_x),
-                bottom: pill_y + pill_h,
-            };
-            if let Some(gp) = gdip_ptr {
-                (*gp).round_rect(
-                    hdc,
-                    &pill_rc,
-                    dip(3, dpi) as f32,
-                    Some(pal.highlight_bg),
-                    None,
-                );
-            } else {
-                fill_solid(hdc, &pill_rc, pal.highlight_bg);
+        for (ms, me, color_idx) in spans {
+            if cur_x >= max_x {
+                break;
             }
-            SetTextColor(hdc, pal.highlight_ink);
-            let mut mrc = RECT {
-                left: pill_rc.left + pad_h,
-                top: rc.top,
-                right: pill_rc.right - pad_h,
-                bottom: rc.bottom,
-            };
-            DrawTextW(
-                hdc,
-                wm.as_ptr(),
-                (wm.len() - 1) as i32,
-                &mut mrc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            cur_x = pill_rc.right + dip(1, dpi);
+            if ms > text_pos {
+                let seg = &snippet[text_pos..ms];
+                SelectObject(hdc, font_body as HGDIOBJ);
+                SetTextColor(hdc, pal.ink_secondary);
+                let wp = to_wide(seg);
+                let mut calc = RECT {
+                    left: cur_x,
+                    top: rc.top,
+                    right: max_x,
+                    bottom: rc.bottom,
+                };
+                DrawTextW(
+                    hdc,
+                    wp.as_ptr(),
+                    (wp.len() - 1) as i32,
+                    &mut calc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | 0x0000_0400,
+                );
+                let avail_w = (max_x - cur_x).max(0);
+                let draw_w = (calc.right - calc.left).min(avail_w);
+                let mut prc = RECT {
+                    left: cur_x,
+                    top: rc.top,
+                    right: cur_x + draw_w,
+                    bottom: rc.bottom,
+                };
+                DrawTextW(
+                    hdc,
+                    wp.as_ptr(),
+                    (wp.len() - 1) as i32,
+                    &mut prc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                cur_x += draw_w;
+            }
+
+            if cur_x + dip(8, dpi) < max_x {
+                let matched = &snippet[ms..me];
+                let (hl_bg, hl_fg) = pal.highlight_slot(color_idx);
+                SelectObject(hdc, font_bold as HGDIOBJ);
+                let wm = to_wide(matched);
+                let mut calc = RECT {
+                    left: 0,
+                    top: rc.top,
+                    right: max_x - cur_x,
+                    bottom: rc.bottom,
+                };
+                DrawTextW(
+                    hdc,
+                    wm.as_ptr(),
+                    (wm.len() - 1) as i32,
+                    &mut calc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | 0x0000_0400,
+                );
+                let mw = (calc.right - calc.left).min(max_x - cur_x - dip(4, dpi));
+                let pad_h = dip(3, dpi);
+                let pill_h = (rc.bottom - rc.top - dip(1, dpi)).clamp(dip(14, dpi), dip(20, dpi));
+                let pill_y = rc.top + ((rc.bottom - rc.top) - pill_h) / 2;
+                let pill_rc = RECT {
+                    left: cur_x,
+                    top: pill_y,
+                    right: (cur_x + mw + pad_h * 2).min(max_x),
+                    bottom: pill_y + pill_h,
+                };
+                if let Some(gp) = gdip_ptr {
+                    (*gp).round_rect(hdc, &pill_rc, dip(3, dpi) as f32, Some(hl_bg), None);
+                } else {
+                    fill_solid(hdc, &pill_rc, hl_bg);
+                }
+                SetTextColor(hdc, hl_fg);
+                let mut mrc = RECT {
+                    left: pill_rc.left + pad_h,
+                    top: rc.top,
+                    right: pill_rc.right - pad_h,
+                    bottom: rc.bottom,
+                };
+                DrawTextW(
+                    hdc,
+                    wm.as_ptr(),
+                    (wm.len() - 1) as i32,
+                    &mut mrc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                cur_x = pill_rc.right + dip(1, dpi);
+            }
+            text_pos = me;
         }
 
-        // Suffix
-        if !suffix.is_empty() && cur_x < max_x {
+        if text_pos < snippet.len() && cur_x < max_x {
+            let suffix = &snippet[text_pos..];
             SelectObject(hdc, font_body as HGDIOBJ);
             SetTextColor(hdc, pal.ink_secondary);
             let ws = to_wide(suffix);
@@ -4418,15 +4496,82 @@ mod win_gui {
         }
     }
 
+    fn current_preview_font_pt() -> i32 {
+        STATE.with(|c| {
+            c.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|st| st.preview_font_pt))
+                .unwrap_or(11)
+        })
+    }
+
     unsafe fn apply_richedit_reader_style(hwnd_preview: HWND, pal: &Palette, is_code: bool) {
+        apply_richedit_reader_style_ex(
+            hwnd_preview,
+            pal,
+            is_code,
+            false,
+            current_preview_font_pt(),
+        );
+    }
+
+    unsafe fn apply_richedit_reader_style_ex(
+        hwnd_preview: HWND,
+        pal: &Palette,
+        is_code: bool,
+        is_table: bool,
+        font_pt: i32,
+    ) {
         SendMessageW(hwnd_preview, EM_SETBKGNDCOLOR, 0, pal.surface as isize);
 
+        // Toggle word-wrap vs aligned horizontal-scroll spreadsheet grid mode
+        let style = GetWindowLongPtrW(hwnd_preview, GWL_STYLE) as u32;
+        let has_hscroll = (style & WS_HSCROLL_FLAG) != 0;
+        if is_table {
+            if !has_hscroll {
+                SetWindowLongPtrW(hwnd_preview, GWL_STYLE, (style | WS_HSCROLL_FLAG) as isize);
+                SetWindowPos(
+                    hwnd_preview,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE_FLAG | SWP_NOSIZE_FLAG | SWP_NOZORDER_FLAG | SWP_FRAMECHANGED_FLAG,
+                );
+            }
+            SendMessageW(hwnd_preview, EM_SETTARGETDEVICE_MSG, 0, 1);
+        } else {
+            if has_hscroll {
+                SetWindowLongPtrW(hwnd_preview, GWL_STYLE, (style & !WS_HSCROLL_FLAG) as isize);
+                SetWindowPos(
+                    hwnd_preview,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE_FLAG | SWP_NOSIZE_FLAG | SWP_NOZORDER_FLAG | SWP_FRAMECHANGED_FLAG,
+                );
+            }
+            SendMessageW(hwnd_preview, EM_SETTARGETDEVICE_MSG, 0, 0);
+        }
+
+        let clamped_pt = font_pt.clamp(8, 28);
+        let twips = if is_table || is_code {
+            (clamped_pt - 1).max(8) * 20
+        } else {
+            clamped_pt * 20
+        };
         let mut cf: CharFormat2W = zeroed();
         cf.cb_size = size_of::<CharFormat2W>() as u32;
         cf.dw_mask = CFM_COLOR | CFM_FACE | CFM_SIZE;
         cf.cr_text_color = pal.ink_primary;
-        cf.y_height = if is_code { 200 } else { 215 }; // ~10pt mono / ~10.75pt prose
-        let face = if is_code {
+        cf.y_height = twips;
+        // NSimSun has exact 2:1 CJK-to-ASCII column ratio on Windows for razor-straight spreadsheet columns
+        let face = if is_table {
+            "NSimSun"
+        } else if is_code {
             "Consolas"
         } else {
             "Microsoft YaHei UI"
@@ -4445,8 +4590,134 @@ mod win_gui {
         pf.cb_size = size_of::<ParaFormat2>() as u32;
         pf.dw_mask = PFM_LINESPACING;
         pf.b_line_spacing_rule = 5; // Multiple of 20 -> 27 = 1.35x airy reading rhythm
-        pf.dy_line_spacing = if is_code { 24 } else { 27 };
+        pf.dy_line_spacing = if is_table {
+            23
+        } else if is_code {
+            24
+        } else {
+            27
+        };
         SendMessageW(hwnd_preview, EM_SETPARAFORMAT, 0, &pf as *const _ as isize);
+    }
+
+    unsafe fn zoom_preview_font(delta_pt: Option<i32>) {
+        let updated = STATE.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let st = b.as_mut()?;
+            let next_pt = match delta_pt {
+                Some(d) => (st.preview_font_pt + d).clamp(8, 28),
+                None => 11,
+            };
+            if next_pt == st.preview_font_pt {
+                return None;
+            }
+            st.preview_font_pt = next_pt;
+            if let Ok(mut g) = st.store.lock() {
+                let _ = g.set_setting("ui.preview_font_pt", &next_pt.to_string());
+            }
+            Some((
+                st.hwnd_preview,
+                st.hwnd_main,
+                st.rich_edit_loaded,
+                palette(st.dark_mode),
+                st.current_is_code,
+                st.current_is_table,
+                next_pt,
+                st.lang.is_en(),
+                st.current_hit.is_some(),
+            ))
+        });
+
+        if let Some((hp, hm, rich, pal, is_code, is_table, pt, en, has_hit)) = updated {
+            if rich {
+                let top_line = SendMessageW(hp, EM_GETFIRSTVISIBLELINE_MSG, 0, 0) as i32;
+                SendMessageW(hp, WM_SETREDRAW_MSG, 0, 0);
+                apply_richedit_reader_style_ex(hp, pal, is_code, is_table, pt);
+                if has_hit {
+                    let info = STATE.with(|c| {
+                        let b = c.borrow();
+                        let st = b.as_ref()?;
+                        Some((
+                            get_window_text(st.hwnd_preview),
+                            st.highlight_terms.clone(),
+                            st.active_regex.clone(),
+                        ))
+                    });
+                    if let Some((txt, terms, regex)) = info {
+                        let _ = highlight_terms_in_richedit(
+                            hp,
+                            &txt,
+                            &terms,
+                            regex.as_deref(),
+                            is_code,
+                            en,
+                        );
+                    }
+                }
+                SendMessageW(hp, WM_SETREDRAW_MSG, 1, 0);
+                let cur_top = SendMessageW(hp, EM_GETFIRSTVISIBLELINE_MSG, 0, 0) as i32;
+                if top_line > 0 && cur_top != top_line {
+                    SendMessageW(hp, EM_LINESCROLL_MSG, 0, (top_line - cur_top) as isize);
+                }
+                InvalidateRect(hp, null(), 1);
+            }
+            set_status_override(Some(if en {
+                format!("Preview font: {pt} pt (Ctrl+Wheel zoom · Ctrl+0 reset)")
+            } else {
+                format!("预览字号：{pt} pt（Ctrl+滚轮缩放 · Ctrl+0 重置）")
+            }));
+            InvalidateRect(hm, null(), 0);
+        }
+    }
+
+    unsafe extern "system" fn preview_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEWHEEL_MSG if (wparam & MK_CONTROL_FLAG) != 0 => {
+                let delta = ((wparam >> 16) as u16) as i16;
+                if delta > 0 {
+                    zoom_preview_font(Some(1));
+                } else if delta < 0 {
+                    zoom_preview_font(Some(-1));
+                }
+                return 0;
+            }
+            WM_KEYDOWN => {
+                let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                if ctrl {
+                    match wparam as u16 {
+                        0x30 | 0x60 => {
+                            zoom_preview_font(None);
+                            return 0;
+                        }
+                        0xBB | 0x6B => {
+                            zoom_preview_font(Some(1));
+                            return 0;
+                        }
+                        0xBD | 0x6D => {
+                            zoom_preview_font(Some(-1));
+                            return 0;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        let orig = ORIG_PREVIEW_PROC.load(Ordering::Relaxed);
+        if orig != 0 {
+            let f: WNDPROC = Some(std::mem::transmute::<
+                usize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(orig));
+            CallWindowProcW(f, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 
     unsafe fn apply_theme(hwnd: HWND, dark: bool) {
@@ -4477,6 +4748,8 @@ mod win_gui {
         };
 
         enable_uxtheme_dark_app(hwnd, dark);
+        let en_now = STATE.with(|c| c.borrow().as_ref().map(|s| s.lang.is_en()).unwrap_or(false));
+        crate::launcher::sync_appearance(dark, en_now);
         let explorer_theme = if dark {
             "DarkMode_Explorer"
         } else {
@@ -5162,12 +5435,158 @@ mod win_gui {
         true
     }
 
+    unsafe fn paint_pdf_highlight_boxes(
+        m: HMODULE,
+        page: *mut core::ffi::c_void,
+        tw: i32,
+        th: i32,
+        dib_bits: *mut u8,
+        terms: &[String],
+        pal: &Palette,
+    ) {
+        if terms.is_empty() || dib_bits.is_null() || tw <= 0 || th <= 0 {
+            return;
+        }
+        let (
+            Some(f_text_load),
+            Some(f_text_close),
+            Some(f_find_start),
+            Some(f_find_next),
+            Some(f_find_close),
+            Some(f_sch_idx),
+            Some(f_sch_cnt),
+            Some(f_cnt_rects),
+            Some(f_get_rect),
+            Some(f_page_to_dev),
+        ) = (
+            GetProcAddress(m, c"FPDFText_LoadPage".as_ptr().cast()),
+            GetProcAddress(m, c"FPDFText_ClosePage".as_ptr().cast()),
+            GetProcAddress(m, c"FPDFText_FindStart".as_ptr().cast()),
+            GetProcAddress(m, c"FPDFText_FindNext".as_ptr().cast()),
+            GetProcAddress(m, c"FPDFText_FindClose".as_ptr().cast()),
+            GetProcAddress(m, c"FPDFText_GetSchResultIndex".as_ptr().cast()),
+            GetProcAddress(m, c"FPDFText_GetSchCount".as_ptr().cast()),
+            GetProcAddress(m, c"FPDFText_CountRects".as_ptr().cast()),
+            GetProcAddress(m, c"FPDFText_GetRect".as_ptr().cast()),
+            GetProcAddress(m, c"FPDF_PageToDevice".as_ptr().cast()),
+        )
+        else {
+            return;
+        };
+
+        type TextLoadFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        type TextCloseFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+        type FindStartFn = unsafe extern "C" fn(
+            *mut core::ffi::c_void,
+            *const u16,
+            u32,
+            i32,
+        ) -> *mut core::ffi::c_void;
+        type FindNextFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+        type SchIntFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+        type CountRectsFn = unsafe extern "C" fn(*mut core::ffi::c_void, i32, i32) -> i32;
+        type GetRectFn = unsafe extern "C" fn(
+            *mut core::ffi::c_void,
+            i32,
+            *mut f64,
+            *mut f64,
+            *mut f64,
+            *mut f64,
+        ) -> i32;
+        type PageToDevFn = unsafe extern "C" fn(
+            *mut core::ffi::c_void,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f64,
+            f64,
+            *mut i32,
+            *mut i32,
+        ) -> i32;
+
+        let text_load: TextLoadFn = std::mem::transmute(f_text_load);
+        let text_close: TextCloseFn = std::mem::transmute(f_text_close);
+        let find_start: FindStartFn = std::mem::transmute(f_find_start);
+        let find_next: FindNextFn = std::mem::transmute(f_find_next);
+        let find_close: TextCloseFn = std::mem::transmute(f_find_close);
+        let sch_idx: SchIntFn = std::mem::transmute(f_sch_idx);
+        let sch_cnt: SchIntFn = std::mem::transmute(f_sch_cnt);
+        let cnt_rects: CountRectsFn = std::mem::transmute(f_cnt_rects);
+        let get_rect: GetRectFn = std::mem::transmute(f_get_rect);
+        let page_to_dev: PageToDevFn = std::mem::transmute(f_page_to_dev);
+
+        let text_page = text_load(page);
+        if text_page.is_null() {
+            return;
+        }
+
+        for (t_idx, raw_term) in terms.iter().enumerate() {
+            let needle = raw_term.trim_end_matches('*').trim();
+            if needle.is_empty() {
+                continue;
+            }
+            let (hr, hg, hb) = pal.pdf_highlight_rgb(t_idx);
+            let wide: Vec<u16> = needle.encode_utf16().chain(Some(0)).collect();
+            let handle = find_start(text_page, wide.as_ptr(), 0, 0);
+            if handle.is_null() {
+                continue;
+            }
+            let mut hits_drawn = 0usize;
+            while find_next(handle) != 0 && hits_drawn < 80 {
+                let start_idx = sch_idx(handle);
+                let count = sch_cnt(handle);
+                if start_idx >= 0 && count > 0 {
+                    let rc_n = cnt_rects(text_page, start_idx, count);
+                    for ri in 0..rc_n.min(8) {
+                        let (mut l, mut t, mut r, mut b) = (0.0, 0.0, 0.0, 0.0);
+                        if get_rect(text_page, ri, &mut l, &mut t, &mut r, &mut b) != 0 {
+                            let (mut x0, mut y0, mut x1, mut y1) = (0, 0, 0, 0);
+                            page_to_dev(page, 0, 0, tw, th, 0, l, t, &mut x0, &mut y0);
+                            page_to_dev(page, 0, 0, tw, th, 0, r, b, &mut x1, &mut y1);
+                            let rx0 = (x0.min(x1) - 2).clamp(0, tw - 1);
+                            let rx1 = (x0.max(x1) + 2).clamp(0, tw - 1);
+                            let ry0 = (y0.min(y1) - 2).clamp(0, th - 1);
+                            let ry1 = (y0.max(y1) + 2).clamp(0, th - 1);
+                            if rx1 <= rx0 || ry1 <= ry0 {
+                                continue;
+                            }
+                            for py in ry0..=ry1 {
+                                let is_border_y = py == ry0 || py == ry1;
+                                for px in rx0..=rx1 {
+                                    let is_border = is_border_y || px == rx0 || px == rx1;
+                                    let alpha: u32 = if is_border { 190 } else { 96 };
+                                    let inv: u32 = 255 - alpha;
+                                    let off = ((py as usize) * (tw as usize) + (px as usize)) * 4;
+                                    let dst_b = *dib_bits.add(off) as u32;
+                                    let dst_g = *dib_bits.add(off + 1) as u32;
+                                    let dst_r = *dib_bits.add(off + 2) as u32;
+                                    *dib_bits.add(off) =
+                                        ((dst_b * inv + (hb as u32) * alpha) / 255) as u8;
+                                    *dib_bits.add(off + 1) =
+                                        ((dst_g * inv + (hg as u32) * alpha) / 255) as u8;
+                                    *dib_bits.add(off + 2) =
+                                        ((dst_r * inv + (hr as u32) * alpha) / 255) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+                hits_drawn += 1;
+            }
+            find_close(handle);
+        }
+        text_close(text_page);
+    }
+
     unsafe fn render_pdf_page_hbitmap(
         st: &mut AppState,
         path: &Path,
         page_idx: i32,
         max_w: i32,
         max_h: i32,
+        terms: &[String],
     ) -> (HBITMAP, i32) {
         let Ok(meta) = fs::metadata(path) else {
             return (null_mut(), 0);
@@ -5308,6 +5727,16 @@ mod win_gui {
                             row_bytes,
                         );
                     }
+                    // Paint translucent color-coded match bounding boxes directly onto rendered page
+                    paint_pdf_highlight_boxes(
+                        m,
+                        page,
+                        tw,
+                        th,
+                        bits as *mut u8,
+                        terms,
+                        palette(st.dark_mode),
+                    );
                     hbm = dib;
                 }
             }
@@ -5368,7 +5797,8 @@ mod win_gui {
             let (new_hbm, page_cnt) = if kind == 1 {
                 (load_image_hbitmap(st, p, max_w as u32, max_h as u32), 1)
             } else if kind == 2 {
-                render_pdf_page_hbitmap(st, p, st.current_pdf_page, max_w, max_h)
+                let hl_terms = st.highlight_terms.clone();
+                render_pdf_page_hbitmap(st, p, st.current_pdf_page, max_w, max_h, &hl_terms)
             } else {
                 (null_mut(), 0)
             };
@@ -6180,6 +6610,7 @@ mod win_gui {
                 st.current_hit = Some(hit.clone());
                 st.current_full_text = normalized;
                 st.current_is_code = is_code_like;
+                st.current_is_table = is_tabular_path(&hit.path);
                 st.current_has_visual = has_visual;
                 st.current_pdf_page = 0;
                 st.current_pdf_page_count = 0;
@@ -6228,6 +6659,8 @@ mod win_gui {
                 hit,
                 st.current_full_text.clone(),
                 st.current_is_code,
+                st.current_is_table,
+                st.preview_font_pt,
                 st.current_has_visual,
                 st.preview_mode,
                 st.highlight_terms.clone(),
@@ -6243,6 +6676,8 @@ mod win_gui {
             hit,
             full_text,
             is_code_like,
+            is_table,
+            font_pt,
             has_visual,
             mode,
             terms,
@@ -6278,7 +6713,14 @@ mod win_gui {
         SendMessageW(hwnd_preview, WM_SETREDRAW_MSG, 0, 0);
         set_window_text(hwnd_preview, &display_text);
         if rich_edit_loaded {
-            apply_richedit_reader_style(hwnd_preview, pal, is_code_like);
+            let use_table_grid = is_table && mode == PreviewMode::FullText;
+            apply_richedit_reader_style_ex(
+                hwnd_preview,
+                pal,
+                is_code_like,
+                use_table_grid,
+                font_pt,
+            );
         }
 
         let entries = if rich_edit_loaded {
@@ -6689,15 +7131,8 @@ mod win_gui {
             scan_off += line.len() + 1;
         }
 
-        // 2. Highlight matched terms / regex spans
-        let mut cf: CharFormat2W = zeroed();
-        cf.cb_size = size_of::<CharFormat2W>() as u32;
-        cf.dw_mask = CFM_BACKCOLOR | CFM_BOLD | CFM_COLOR;
-        cf.dw_effects = CFE_BOLD;
-        cf.cr_back_color = pal.highlight_bg;
-        cf.cr_text_color = pal.highlight_ink;
-
-        let mut spans: Vec<(usize, usize)> = Vec::new();
+        // 2. Highlight matched terms / regex spans with distinct per-keyword colors
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
         if let Some(pat) = regex_pattern {
             if let Ok(re) = RegexBuilder::new(pat)
                 .case_insensitive(true)
@@ -6706,12 +7141,12 @@ mod win_gui {
             {
                 for m in re.find_iter(&clean).take(160) {
                     if m.start() < m.end() {
-                        spans.push((m.start(), m.end()));
+                        spans.push((m.start(), m.end(), 0));
                     }
                 }
             }
         }
-        for term in terms {
+        for (term_idx, term) in terms.iter().enumerate() {
             let needle = term.trim_end_matches('*').to_lowercase();
             if needle.is_empty() {
                 continue;
@@ -6732,23 +7167,30 @@ mod win_gui {
                         .unwrap_or(clean.len());
                     let lt = clean[ls..le].trim();
                     if !(lt.starts_with("--- [") && lt.ends_with("] ---")) {
-                        spans.push((byte_start, byte_end));
+                        spans.push((byte_start, byte_end, term_idx));
                     }
                 }
-                if spans.len() >= 160 {
+                if spans.len() >= 200 {
                     break;
                 }
                 search_from = byte_end;
             }
-            if spans.len() >= 160 {
+            if spans.len() >= 200 {
                 break;
             }
         }
-        spans.sort_unstable();
-        spans.dedup();
+        spans.sort_unstable_by_key(|&(bs, be, _)| (bs, be));
+        spans.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 
         let mut entries: Vec<MatchEntry> = Vec::with_capacity(spans.len());
-        for (bs, be) in spans {
+        let mut cf: CharFormat2W = zeroed();
+        cf.cb_size = size_of::<CharFormat2W>() as u32;
+        cf.dw_mask = CFM_BACKCOLOR | CFM_BOLD | CFM_COLOR;
+        cf.dw_effects = CFE_BOLD;
+        for (bs, be, color_idx) in spans {
+            let (hl_bg, hl_fg) = pal.highlight_slot(color_idx);
+            cf.cr_back_color = hl_bg;
+            cf.cr_text_color = hl_fg;
             let u16_start = clean[..bs].encode_utf16().count() as isize;
             let u16_end = clean[..be].encode_utf16().count() as isize;
             let (page_num, location, excerpt) =
@@ -7250,7 +7692,21 @@ mod win_gui {
         let p = Path::new(path);
         match route_extractor(p) {
             Some(ExtractorKind::Text) => extract_text_file(p, PREVIEW_MAX_BYTES)
-                .map(|r| format_with_line_numbers(&r.text))
+                .map(|r| {
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if ext == "csv" || ext == "tsv" {
+                        let delim = if ext == "tsv" { '\t' } else { ',' };
+                        let aligned = format_csv_as_aligned_table(&r.text, delim, 2000);
+                        if !aligned.trim().is_empty() {
+                            return aligned;
+                        }
+                    }
+                    format_with_line_numbers(&r.text)
+                })
                 .unwrap_or_else(|_| {
                     if fallback_snippet.is_empty() {
                         format_filename_only_dossier(hit, en)
@@ -7350,6 +7806,223 @@ mod win_gui {
         });
         if let Some(joined) = joined_opt {
             copy_text_to_clipboard(hwnd, &joined);
+        }
+    }
+
+    /// Places selected file(s) onto the Windows clipboard as native `CF_HDROP` so users can
+    /// press `Ctrl+V` directly inside WeChat, WPS, Outlook, or File Explorer.
+    unsafe fn copy_selected_files_hdrop(hwnd: HWND) {
+        #[repr(C)]
+        struct DropFilesHeader {
+            p_files: u32,
+            pt_x: i32,
+            pt_y: i32,
+            f_nc: i32,
+            f_wide: i32,
+        }
+        let (paths, en) = STATE.with(|cell| {
+            let borrow = cell.borrow();
+            let Some(st) = borrow.as_ref() else {
+                return (Vec::new(), false);
+            };
+            let mut out: Vec<String> = Vec::new();
+            for i in selected_hit_indices(st.hwnd_list) {
+                if let Some(h) = st.hits.get(i) {
+                    let real = h
+                        .path
+                        .split_once("!/")
+                        .map(|(a, _)| a)
+                        .unwrap_or(&h.path)
+                        .trim();
+                    if !real.is_empty()
+                        && Path::new(real).exists()
+                        && !out.iter().any(|p| p.eq_ignore_ascii_case(real))
+                    {
+                        out.push(real.to_string());
+                    }
+                }
+            }
+            (out, st.lang.is_en())
+        });
+        if paths.is_empty() {
+            return;
+        }
+        let mut wide_buf: Vec<u16> = Vec::new();
+        for p in &paths {
+            wide_buf.extend(OsStr::new(p).encode_wide());
+            wide_buf.push(0);
+        }
+        wide_buf.push(0); // double-NUL terminator required by CF_HDROP
+        let total_bytes = size_of::<DropFilesHeader>() + wide_buf.len() * size_of::<u16>();
+
+        if OpenClipboard(hwnd) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
+        if !hmem.is_null() {
+            let dst = GlobalLock(hmem) as *mut u8;
+            if !dst.is_null() {
+                let hdr = DropFilesHeader {
+                    p_files: size_of::<DropFilesHeader>() as u32,
+                    pt_x: 0,
+                    pt_y: 0,
+                    f_nc: 0,
+                    f_wide: 1,
+                };
+                std::ptr::copy_nonoverlapping(
+                    &hdr as *const DropFilesHeader as *const u8,
+                    dst,
+                    size_of::<DropFilesHeader>(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    wide_buf.as_ptr() as *const u8,
+                    dst.add(size_of::<DropFilesHeader>()),
+                    wide_buf.len() * size_of::<u16>(),
+                );
+                GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_HDROP_VAL, hmem);
+            }
+        }
+        CloseClipboard();
+        let cnt = paths.len();
+        set_status_override(Some(if en {
+            format!("Copied {cnt} file(s) to clipboard (paste into WeChat/WPS/Explorer)")
+        } else {
+            format!("已复制 {cnt} 个文件实体（可直接 Ctrl+V 粘贴到微信 / WPS / 资源管理器）")
+        }));
+        InvalidateRect(hwnd, null(), 0);
+    }
+
+    /// Copies the selected hit(s) formatted as clean Markdown citations with clickable `file:///` links.
+    unsafe fn copy_selected_as_markdown_citation(hwnd: HWND) {
+        let info = STATE.with(|cell| {
+            let b = cell.borrow();
+            let st = b.as_ref()?;
+            let idxs = selected_hit_indices(st.hwnd_list);
+            let mut blocks: Vec<String> = Vec::new();
+            for i in idxs {
+                let Some(hit) = st.hits.get(i) else {
+                    continue;
+                };
+                let fname = Path::new(&hit.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&hit.path);
+                let real = hit
+                    .path
+                    .split_once("!/")
+                    .map(|(a, _)| a)
+                    .unwrap_or(&hit.path);
+                let uri_path = real.replace('\\', "/").replace(' ', "%20");
+                let dt = format_unix_mtime(hit.mtime);
+                let loc_hint = if st
+                    .current_hit
+                    .as_ref()
+                    .map(|c| c.path == hit.path)
+                    .unwrap_or(false)
+                {
+                    st.match_entries
+                        .get(st.current_match_idx)
+                        .map(|m| format!(" · {}", m.location))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let snip = if !hit.snippet.trim().is_empty() {
+                    let (clean, _) = wispseek::secrets::redact_secrets(hit.snippet.trim());
+                    format!("\n> {}", clean.replace(['\r', '\n'], " "))
+                } else {
+                    String::new()
+                };
+                blocks.push(format!(
+                    "> **[{fname}](file:///{uri_path})**（{dt}{loc_hint}）{snip}"
+                ));
+            }
+            if blocks.is_empty() {
+                None
+            } else {
+                Some((blocks.join("\r\n\r\n"), st.lang.is_en()))
+            }
+        });
+        if let Some((md, en)) = info {
+            copy_text_to_clipboard(hwnd, &md);
+            set_status_override(Some(if en {
+                "Copied as Markdown citation".to_string()
+            } else {
+                "已复制为 Markdown 引用（含文件路径与摘录）".to_string()
+            }));
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+
+    /// Copies structured, Secret-Firewall-redacted document context ready to paste into any AI chat.
+    unsafe fn copy_selected_for_ai(hwnd: HWND) {
+        let info = STATE.with(|cell| {
+            let b = cell.borrow();
+            let st = b.as_ref()?;
+            let idx = selected_hit_indices(st.hwnd_list)
+                .into_iter()
+                .next()
+                .or(st.selected_hit_idx)?;
+            let hit = st.hits.get(idx)?;
+            let fname = Path::new(&hit.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&hit.path);
+            let query = st.active_query.trim();
+            let raw_excerpt = if st
+                .current_hit
+                .as_ref()
+                .map(|c| c.path == hit.path)
+                .unwrap_or(false)
+                && !st.current_full_text.trim().is_empty()
+            {
+                let summary = build_matches_summary_text(
+                    &st.current_full_text,
+                    &st.highlight_terms,
+                    st.active_regex.as_deref(),
+                    st.current_is_code,
+                    st.lang.is_en(),
+                );
+                let src = if !summary.trim().is_empty() && !st.match_entries.is_empty() {
+                    summary
+                } else {
+                    st.current_full_text.clone()
+                };
+                src.chars().take(1800).collect::<String>()
+            } else {
+                hit.snippet.clone()
+            };
+            let (safe_excerpt, redacted) = wispseek::secrets::redact_secrets(raw_excerpt.trim());
+            let redact_note = if redacted > 0 {
+                if st.lang.is_en() {
+                    format!(" (Secret Firewall redacted {redacted} token(s))")
+                } else {
+                    format!("（已由 Secret Firewall 自动脱敏 {redacted} 处敏感凭证）")
+                }
+            } else {
+                String::new()
+            };
+            let block = format!(
+                "【参考文档】{fname}\r\n【本地路径】{}\r\n【更新时间】{} · {}\r\n【检索词】{}{}\r\n---\r\n{}\r\n---",
+                hit.path,
+                format_unix_mtime(hit.mtime),
+                format_size(hit.size),
+                if query.is_empty() { "(无)" } else { query },
+                redact_note,
+                safe_excerpt.replace("\r\n", "\n").replace('\n', "\r\n"),
+            );
+            Some((block, st.lang.is_en()))
+        });
+        if let Some((text, en)) = info {
+            copy_text_to_clipboard(hwnd, &text);
+            set_status_override(Some(if en {
+                "Copied AI-ready context (secret-redacted)".to_string()
+            } else {
+                "已复制「发给 AI」结构化摘录（已过敏感信息防火墙）".to_string()
+            }));
+            InvalidateRect(hwnd, null(), 0);
         }
     }
 
@@ -7501,6 +8174,46 @@ mod win_gui {
             .as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let copy_file_lbl = if sel_count > 1 {
+            if en {
+                format!("Copy files to clipboard ({sel_count}) — paste to WeChat/WPS")
+            } else {
+                format!("复制文件实体 ({sel_count} 项 · 可粘贴到微信/WPS)")
+            }
+        } else if en {
+            "Copy file (paste into WeChat / WPS / Explorer)".to_string()
+        } else {
+            "复制文件（可 Ctrl+V 粘贴到微信 / WPS）".to_string()
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_CTX_COPY_FILE,
+            to_wide(&copy_file_lbl).as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_CTX_COPY_MD_CITE,
+            to_wide(if en {
+                "Copy as Markdown citation"
+            } else {
+                "复制为 Markdown 引用"
+            })
+            .as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_CTX_COPY_FOR_AI,
+            to_wide(if en {
+                "Copy structured excerpt for AI (secret-redacted)"
+            } else {
+                "整理为「发给 AI」摘录（自动脱敏）"
+            })
+            .as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let copy_path_lbl = if sel_count > 1 {
             if en {
                 format!("Copy selected paths ({sel_count})")
@@ -7608,10 +8321,14 @@ mod win_gui {
         let Some(raw_path) = path_opt else {
             return;
         };
+        open_path_safely(&raw_path, reveal_in_explorer);
+    }
+
+    unsafe fn open_path_safely(raw_path: &str, reveal_in_explorer: bool) {
         let target = raw_path
             .split_once("!/")
             .map(|(arc, _)| arc)
-            .unwrap_or(&raw_path);
+            .unwrap_or(raw_path);
 
         if reveal_in_explorer {
             let verb = to_wide("open");
@@ -7731,7 +8448,7 @@ mod win_gui {
         let drives = list_local_drives();
         let drive_extra = if drives.len() > 4 { 26 } else { 0 };
         let win_w = dip(632, d);
-        let win_h = dip(678 + drive_extra, d);
+        let win_h = dip(740 + drive_extra, d);
         let dlg = CreateWindowExW(
             0,
             cls.as_ptr(),
@@ -8079,22 +8796,25 @@ mod win_gui {
         );
         SendMessageW(edit_excl_exts, WM_SETFONT, font_small as usize, 1);
 
-        // Section 4: Local Semantic Rerank
+        // Section 4: Local Persistent Vector Store, Chinese Precision & Quick Launcher
         let y_s4 = y_s3 + 152;
-        mk_sec(
-            if en {
-                "Local semantic rerank (loopback only)"
-            } else {
-                "本地语义重排（仅限 127.0.0.1 回环地址）"
-            },
-            20,
-            y_s4,
-            500,
-        );
+        let (vec_done, vec_total) = STATE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|s| s.store.lock().ok())
+                .and_then(|g| g.vector_stats(None).ok())
+                .unwrap_or((0, 0))
+        });
+        let s4_title = if en {
+            format!("Local Vector Search (loopback only · {vec_done}/{vec_total} embedded)")
+        } else {
+            format!("本地持久向量搜索（仅限回环地址 · 已向量化 {vec_done}/{vec_total} 份）")
+        };
+        mk_sec(&s4_title, 20, y_s4, 576);
         let rc_sem_ep = RECT {
             left: dip(20, d),
             top: dip(y_s4 + 26, d),
-            right: dip(344, d),
+            right: dip(292, d),
             bottom: dip(y_s4 + 56, d),
         };
         let edit_sem_endpoint = CreateWindowExW(
@@ -8121,9 +8841,9 @@ mod win_gui {
         );
 
         let rc_sem_mdl = RECT {
-            left: dip(354, d),
+            left: dip(300, d),
             top: dip(y_s4 + 26, d),
-            right: dip(492, d),
+            right: dip(416, d),
             bottom: dip(y_s4 + 56, d),
         };
         let edit_sem_model = CreateWindowExW(
@@ -8142,16 +8862,47 @@ mod win_gui {
         );
         SendMessageW(edit_sem_model, WM_SETFONT, font_small as usize, 1);
         mk_btn(
-            if en { "Test" } else { "测试连接" },
+            if en { "Test" } else { "探测连接" },
             ID_SET_BTN_TEST_SEM,
-            502,
+            424,
             y_s4 + 26,
-            94,
+            82,
+            30,
+        );
+        mk_btn(
+            if en { "Build Vec" } else { "构建向量库" },
+            ID_SET_BTN_BUILD_VEC,
+            512,
+            y_s4 + 26,
+            84,
             30,
         );
 
+        let chk_cjk_seg = mk_chk(
+            if en {
+                "Chinese word-boundary precision filter (suppresses bigram cross-word false hits)"
+            } else {
+                "中文分词边界过滤（减少「联合|作业」跨词误命中，零常驻内存）"
+            },
+            ID_SET_CHK_CJK_SEG,
+            20,
+            y_s4 + 66,
+            560,
+        );
+        let chk_quick_launcher = mk_chk(
+            if en {
+                "Alt+Q opens Spotlight Quick Launcher (with Open/Save File Dialog sync)"
+            } else {
+                "Alt+Q 优先唤起极速悬浮条（自动联动打开/保存文件对话框）"
+            },
+            ID_SET_CHK_QUICK_LAUNCHER,
+            20,
+            y_s4 + 92,
+            560,
+        );
+
         // Footer Action Bar
-        let y_foot = y_s4 + 76;
+        let y_foot = y_s4 + 132;
         let footer_y = dip(y_foot, d);
         mk_btn(
             if en {
@@ -8203,6 +8954,8 @@ mod win_gui {
                     chk_ocr,
                     chk_batt_defer,
                     chk_all_names,
+                    chk_quick_launcher,
+                    chk_cjk_seg,
                     edit_excl_dirs,
                     edit_excl_exts,
                     edit_sem_endpoint,
@@ -8272,6 +9025,18 @@ mod win_gui {
                 usize::from(g.index_all_filenames()),
                 0,
             );
+            SendMessageW(
+                dlg.chk_cjk_seg,
+                BM_SETCHECK,
+                usize::from(g.cjk_boundary_filter()),
+                0,
+            );
+            SendMessageW(
+                dlg.chk_quick_launcher,
+                BM_SETCHECK,
+                usize::from(st.quick_launcher_mode),
+                0,
+            );
 
             if let Ok((dirs, exts)) = g.list_exclusions() {
                 set_window_text(dlg.edit_excl_dirs, &dirs.join(", "));
@@ -8307,6 +9072,9 @@ mod win_gui {
             let exts_raw = get_window_text(dlg.edit_excl_exts);
             let sem_ep = get_window_text(dlg.edit_sem_endpoint);
             let sem_mdl = get_window_text(dlg.edit_sem_model);
+            let ql_on =
+                SendMessageW(dlg.chk_quick_launcher, BM_GETCHECK, 0, 0) as usize == BST_CHECKED_VAL;
+            st.quick_launcher_mode = ql_on;
             if let Ok(mut g) = st.store.lock() {
                 let _ = g.set_setting("enable_text", chk(dlg.chk_text));
                 let _ = g.set_setting("enable_office", chk(dlg.chk_office));
@@ -8315,6 +9083,8 @@ mod win_gui {
                 let _ = g.set_setting("enable_image_ocr", chk(dlg.chk_ocr));
                 let _ = g.set_setting("power.defer_heavy_on_battery", chk(dlg.chk_batt_defer));
                 let _ = g.set_setting("index_all_filenames", chk(dlg.chk_all_names));
+                let _ = g.set_setting("cjk_boundary_filter", chk(dlg.chk_cjk_seg));
+                let _ = g.set_setting("ui.quick_launcher", if ql_on { "1" } else { "0" });
                 let _ = g.set_semantic_config(&sem_ep, &sem_mdl);
 
                 if let Ok((old_dirs, old_exts)) = g.list_exclusions() {
@@ -8602,31 +9372,122 @@ mod win_gui {
                                 .unwrap_or_default()
                         });
                         let (title, body, icon) =
-                            match wispseek::rerank::parse_loopback_endpoint(&ep) {
-                                Ok((_, addr, _)) => {
-                                    match std::net::TcpStream::connect_timeout(
-                                        &addr,
-                                        std::time::Duration::from_secs(2),
-                                    ) {
-                                        Ok(_) => (
-                                            "连接成功",
-                                            format!("已连接到本机回环语义服务：{addr}"),
-                                            MB_OK | MB_ICONINFORMATION,
+                            match wispseek::rerank::probe_local_endpoint(&ep) {
+                                Ok(models) => {
+                                    let model_note = if models.is_empty() {
+                                        "未列出模型列表（如用 llama.cpp 可直接填入模型名）。"
+                                            .to_string()
+                                    } else {
+                                        format!(
+                                            "已发现本机模型：\n• {}",
+                                            models.iter().take(8).cloned().collect::<Vec<_>>().join("\n• ")
+                                        )
+                                    };
+                                    (
+                                        "本地语义服务连接成功",
+                                        format!(
+                                            "已连接到回环服务：{}\n\n{}\n\n提示：点击「构建向量库」后即可实现真正的 BM25 + 本地向量混合检索。",
+                                            ep.trim(),
+                                            model_note
                                         ),
-                                        Err(e) => (
-                                            "连接失败",
-                                            format!("地址有效但本机服务未启动（{addr}）：\n{e}"),
-                                            MB_OK | MB_ICONWARNING,
-                                        ),
-                                    }
+                                        MB_OK | MB_ICONINFORMATION,
+                                    )
                                 }
                                 Err(msg) => (
-                                    "地址校验未通过",
-                                    format!("{msg}\n\n示例：http://127.0.0.1:11434"),
+                                    "地址校验或连接未通过",
+                                    format!(
+                                        "{msg}\n\n请先在本机启动 Ollama（如：ollama pull bge-m3），并填入：\nhttp://127.0.0.1:11434"
+                                    ),
                                     MB_OK | MB_ICONWARNING,
                                 ),
                             };
                         MessageBoxW(hwnd, to_wide(&body).as_ptr(), to_wide(title).as_ptr(), icon);
+                    }
+                    ID_SET_BTN_BUILD_VEC => {
+                        let cfg_opt = STATE.with(|c| {
+                            let b = c.borrow();
+                            let st = b.as_ref()?;
+                            let d = st.settings_dlg.as_ref()?;
+                            let ep = get_window_text(d.edit_sem_endpoint).trim().to_string();
+                            let mdl = get_window_text(d.edit_sem_model).trim().to_string();
+                            let eff_mdl = if mdl.is_empty() {
+                                "bge-m3".to_string()
+                            } else {
+                                mdl
+                            };
+                            Some((
+                                ep,
+                                eff_mdl,
+                                st.hwnd_main as usize,
+                                Arc::clone(&st.vec_build_msg),
+                            ))
+                        });
+                        if let Some((ep, mdl, main_raw, msg_slot)) = cfg_opt {
+                            if let Err(err) = wispseek::rerank::parse_loopback_endpoint(&ep) {
+                                MessageBoxW(
+                                    hwnd,
+                                    to_wide(&format!(
+                                        "请先填入有效的本机回环地址（如 http://127.0.0.1:11434）：\n{err}"
+                                    ))
+                                    .as_ptr(),
+                                    to_wide("构建本地向量库").as_ptr(),
+                                    MB_OK | MB_ICONWARNING,
+                                );
+                            } else {
+                                // Persist semantic config first
+                                STATE.with(|c| {
+                                    if let Some(st) = c.borrow().as_ref() {
+                                        if let Ok(mut g) = st.store.lock() {
+                                            let _ = g.set_semantic_config(&ep, &mdl);
+                                        }
+                                    }
+                                });
+                                set_status_override(Some(format!(
+                                    "正在后台构建本地向量库（模型：{mdl}）..."
+                                )));
+                                let db_path = default_db_path();
+                                let worker = worker_exe_for_gui();
+                                let sem_cfg = wispseek::rerank::SemanticConfig {
+                                    endpoint: ep,
+                                    model: mdl.clone(),
+                                };
+                                thread::spawn(move || {
+                                    let summary = match Store::open(&db_path) {
+                                        Ok(mut bg_store) => {
+                                            if let Some(w) = worker {
+                                                bg_store.set_worker_exe(w);
+                                            }
+                                            match bg_store.build_vectors(&sem_cfg, 2000, None, None)
+                                            {
+                                                Ok(st) => format!(
+                                                    "本地向量库更新完成（{}）：新增 {} 份 · 已有 {} 份{}",
+                                                    mdl,
+                                                    st.embedded,
+                                                    st.skipped_up_to_date,
+                                                    if st.failed > 0 {
+                                                        format!(" · 跳过/失败 {} 份", st.failed)
+                                                    } else {
+                                                        String::new()
+                                                    }
+                                                ),
+                                                Err(e) => format!("构建向量库失败：{e}"),
+                                            }
+                                        }
+                                        Err(e) => format!("打开索引库失败：{e}"),
+                                    };
+                                    if let Ok(mut g) = msg_slot.lock() {
+                                        *g = summary;
+                                    }
+                                    PostMessageW(main_raw as HWND, WM_VEC_BUILD_DONE, 0, 0);
+                                });
+                                MessageBoxW(
+                                    hwnd,
+                                    to_wide("已在后台开始构建本地持久化向量库（不阻塞搜索），完成后会在底部状态栏提示。").as_ptr(),
+                                    to_wide("构建本地向量库").as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                        }
                     }
                     ID_SET_BTN_SAVE => {
                         save_settings_from_dialog();
@@ -9211,8 +10072,69 @@ mod win_gui {
             }
             WM_HOTKEY => {
                 if wparam as i32 == HOTKEY_ALT_Q {
-                    toggle_main_window(hwnd);
+                    let ql_snap = STATE.with(|c| {
+                        let b = c.borrow();
+                        let st = b.as_ref()?;
+                        Some((
+                            st.quick_launcher_mode,
+                            Arc::clone(&st.store),
+                            st.dark_mode,
+                            st.lang.is_en(),
+                            st.dpi,
+                        ))
+                    });
+                    if let Some((true, store, dark, en, dpi)) = ql_snap {
+                        crate::launcher::toggle(hwnd, store, dark, en, dpi);
+                    } else {
+                        toggle_main_window(hwnd);
+                    }
                 }
+                0
+            }
+            crate::launcher::WM_QL_EXPAND_WORKBENCH => {
+                if let Some(act) = crate::launcher::take_pending_action() {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                    let hs = STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd_search));
+                    if let Some(h_search) = hs {
+                        if !act.query.is_empty() {
+                            set_window_text(h_search, &act.query);
+                            let u16_len = act.query.encode_utf16().count();
+                            SendMessageW(h_search, EM_SETSEL, u16_len, u16_len as isize);
+                        }
+                        SetFocus(h_search);
+                    }
+                    perform_search();
+                    if !act.path.is_empty() {
+                        let found_idx = STATE.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .and_then(|s| s.hits.iter().position(|h| h.path == act.path))
+                        });
+                        if let Some(idx) = found_idx {
+                            show_preview_for_index(idx);
+                        }
+                    }
+                }
+                0
+            }
+            crate::launcher::WM_QL_OPEN_PATH => {
+                if let Some(act) = crate::launcher::take_pending_action() {
+                    open_path_safely(&act.path, act.reveal_in_explorer);
+                }
+                0
+            }
+            WM_VEC_BUILD_DONE => {
+                let msg = STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .and_then(|s| s.vec_build_msg.lock().ok().map(|g| g.clone()))
+                        .unwrap_or_default()
+                });
+                if !msg.is_empty() {
+                    set_status_override(Some(msg));
+                }
+                InvalidateRect(hwnd, null(), 0);
                 0
             }
             WM_TRAY_ICON => {
@@ -9444,6 +10366,9 @@ mod win_gui {
                     ID_BTN_OPEN_DIR | ID_CTX_OPEN_DIR => open_selected_hit(true),
                     ID_CTX_OPEN_FILE => open_selected_hit(false),
                     ID_CTX_OPEN_VSCODE => open_selected_in_vscode(),
+                    ID_CTX_COPY_FILE => copy_selected_files_hdrop(hwnd),
+                    ID_CTX_COPY_MD_CITE => copy_selected_as_markdown_citation(hwnd),
+                    ID_CTX_COPY_FOR_AI => copy_selected_for_ai(hwnd),
                     ID_CTX_COPY_PATH => copy_selected_path_to_clipboard(hwnd),
                     ID_CTX_COPY_SNIPPET => copy_selected_snippet_to_clipboard(hwnd),
                     ID_CTX_BATCH_ARCHIVE => batch_archive_selected_files(hwnd),
@@ -9539,6 +10464,7 @@ mod win_gui {
                 0
             }
             WM_DESTROY => {
+                crate::launcher::destroy();
                 save_window_layout(hwnd);
                 PostQuitMessage(0);
                 0

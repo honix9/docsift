@@ -1,12 +1,12 @@
 {
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Lightweight, low-memory, pure-local full-text document search engine (Rust + native Win32 GUI)",
     "homepage": "https://github.com/honix9/wispseek",
     "license": "MIT OR Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/honix9/wispseek/releases/download/v0.2.0/WispSeek-0.2.0-windows-x64-full-pdfium.zip",
-            "hash": "546ace95933c5610778fd7917f2c145b6d27fe6d62ae1dce78c1cef98e9798ab"
+            "url": "https://github.com/honix9/wispseek/releases/download/v0.3.0/WispSeek-0.3.0-windows-x64-full-pdfium.zip",
+            "hash": "16759d31de1981e3e400401031f9498e6afe3e2545995302d058d89d113c90b7"
         }
     },
     "bin": [

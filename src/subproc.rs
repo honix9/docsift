@@ -553,6 +553,134 @@ fn collect_xmind_json_text(val: &serde_json::Value, out: &mut String, max_bytes:
     }
 }
 
+/// Estimates fixed-width terminal/NSimSun display column width of a Unicode character
+/// (CJK / Fullwidth glyphs count as 2 columns; ASCII and narrow glyphs count as 1).
+#[inline]
+pub fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if ch.is_control() {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Computes fixed-width display column width of a string.
+pub fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// Pads `cell` with trailing spaces to reach `target_w` display columns (never truncates data
+/// so full-text search & in-document highlighting never miss a keyword).
+fn pad_cell_display(cell: &str, target_w: usize, out: &mut String) {
+    let w = str_display_width(cell);
+    out.push_str(cell);
+    if w < target_w {
+        for _ in 0..(target_w - w) {
+            out.push(' ');
+        }
+    }
+}
+
+/// Formats tabular rows with true column alignment (` │ ` separators + `───┼───` header rule)
+/// tuned for fixed-width CJK fonts (`NSimSun` / `SimSun`).
+pub fn format_aligned_table(rows: &[Vec<String>], max_col_width: usize) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if col_count == 0 {
+        return String::new();
+    }
+    let mut widths = vec![2usize; col_count];
+    for row in rows.iter().take(400) {
+        for (c, cell) in row.iter().enumerate() {
+            let w = str_display_width(cell).min(max_col_width);
+            if w > widths[c] {
+                widths[c] = w;
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for (r_idx, row) in rows.iter().enumerate() {
+        for (c, &col_w) in widths.iter().enumerate().take(col_count) {
+            if c > 0 {
+                out.push_str(" │ ");
+            }
+            let cell = row.get(c).map(String::as_str).unwrap_or("");
+            if c + 1 == col_count {
+                out.push_str(cell);
+            } else {
+                pad_cell_display(cell, col_w, &mut out);
+            }
+        }
+        out.push('\n');
+        if r_idx == 0 && rows.len() > 1 {
+            for (c, &w) in widths.iter().enumerate() {
+                if c > 0 {
+                    out.push_str("─┼─");
+                }
+                for _ in 0..w.max(2) {
+                    out.push('─');
+                }
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Parses CSV/TSV text (handling quoted commas) into an aligned multi-column table for preview.
+pub fn format_csv_as_aligned_table(raw: &str, delimiter: char, max_rows: usize) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for line in raw.lines().take(max_rows) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut cells: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            } else if ch == delimiter && !in_quotes {
+                cells.push(cur.trim().replace(['\r', '\n', '\t'], " "));
+                cur.clear();
+            } else {
+                cur.push(ch);
+            }
+        }
+        cells.push(cur.trim().replace(['\r', '\n', '\t'], " "));
+        if cells.iter().any(|c| !c.is_empty()) {
+            rows.push(cells);
+        }
+    }
+    format_aligned_table(&rows, 28)
+}
+
 fn extract_spreadsheet_calamine(path: &Path, max_bytes: usize) -> ExtractResponse {
     let mut wb = match open_workbook_auto(path) {
         Ok(w) => w,
@@ -566,35 +694,32 @@ fn extract_spreadsheet_calamine(path: &Path, max_bytes: usize) -> ExtractRespons
             break;
         }
         if let Ok(range) = wb.worksheet_range(sheet) {
-            let mut sheet_body = String::new();
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            let mut est_bytes = 0usize;
             for row in range.rows() {
-                if out.len() + sheet_body.len() >= max_bytes {
+                if out.len() + est_bytes >= max_bytes {
                     break;
                 }
-                let mut line_non_empty = false;
-                for cell in row {
-                    let s = cell.to_string();
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        if line_non_empty {
-                            sheet_body.push_str("  |  ");
-                        }
-                        sheet_body.push_str(trimmed);
-                        line_non_empty = true;
-                    }
+                let mut cells: Vec<String> = row
+                    .iter()
+                    .map(|c| c.to_string().trim().replace(['\r', '\n', '\t'], " "))
+                    .collect();
+                while cells.last().map(|s| s.is_empty()).unwrap_or(false) {
+                    cells.pop();
                 }
-                if line_non_empty {
-                    sheet_body.push('\n');
+                if cells.iter().any(|s| !s.is_empty()) {
+                    est_bytes += cells.iter().map(|s| s.len() + 4).sum::<usize>() + 8;
+                    rows.push(cells);
                 }
             }
-            if !sheet_body.is_empty() {
+            if !rows.is_empty() {
                 if !out.is_empty() {
                     out.push('\n');
                 }
                 if multi_sheet || !sheet.trim().is_empty() {
                     out.push_str(&format!("--- [工作表: {}] ---\n", sheet.trim()));
                 }
-                out.push_str(&sheet_body);
+                out.push_str(&format_aligned_table(&rows, 28));
             }
         }
     }

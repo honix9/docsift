@@ -5,6 +5,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.0] — 2026-12-23 (Preview Reading Polish, Chinese Precision & Persistent Local Vector Hybrid Search, Quick Launcher & File Dialog Sync)
+
+### Added
+- **Preview & Reading Experience Polish**:
+  - **`Ctrl + Mouse Wheel` Preview Font Zoom** (`Ctrl+0` reset, `Ctrl+=/-` step, 8–28 pt) persisted via `ui.preview_font_pt` without losing reading scroll position.
+  - **Multi-Keyword Distinct Highlight Colors (5-Color Optical Palette)**: distinct keywords (e.g. `预算 合同`) are color-coded (Warm Amber, Soft Cyan, Soft Mint, Soft Rose, Soft Lavender) consistently across result cards, RichEdit full-text/matches summary previews, and PDF visual page boxes.
+  - **Excel / CSV True Column-Aligned Grid View**: East-Asian display-width column alignment (` │ ` separators + `───┼───` header dividers) rendered in fixed-width 2:1 `NSimSun` with horizontal scroll enabled strictly for aligned spreadsheets (`.xlsx`/`.xls`/`.xlsb`/`.ods`/`.et`/`.csv`/`.tsv`).
+  - **PDF In-Page Match Bounding-Box Highlights**: dynamically invokes PDFium `FPDFText_LoadPage` / `FPDFText_FindStart` / `FPDFText_GetRect` / `FPDF_PageToDevice` to alpha-blend translucent color-coded match boxes directly onto rendered PDF pages.
+- **Chinese Precision & True Offline Hybrid Vector Search**:
+  - **Zero-Idle-RAM On-Demand Chinese Segmentation (`src/cjk_seg.rs`)**: static `.rodata` Chinese lexicon + Bidirectional Maximum Matching (BiMM) filters bigram cross-word-boundary false hits (e.g. searching `合作` no longer falsely hits `联合|作业`) with 0 B heap allocation at idle (`cjk_boundary_filter`, ON by default).
+  - **Persistent Local SQLite Vector Store (`doc_vectors`) & True Hybrid Recall**: stores L2-normalized document embeddings inside `index.db` via strictly loopback-only local servers (Ollama `/api/embed` or `llama.cpp` `/v1/embeddings`); fuses BM25 + streamed SQLite vector recall via RRF so zero-keyword-overlap conceptual queries (e.g. `报销流程` → `费用审批办法`) work 100% offline. Added `wispseek embed` CLI, one-click `构建向量库` in Settings, and live Ollama/OpenAI model discovery in `探测连接`.
+- **Spotlight Quick Launcher & Workflow Integration**:
+  - **Global Spotlight / Listary Quick Launcher (`src/bin/wispseek-gui/launcher.rs`)**: `Alt+Q` opens a frameless Win11 rounded floating search bar centered on the active monitor (`Enter` open, `Ctrl+Enter` folder, `Tab` expand seamlessly to full workbench, `Esc` or click-outside instant hide).
+  - **Windows Open/Save File Dialog Linkage**: pressing `Alt+Q` inside any standard Windows `#32770` Open/Save dialog automatically links to it; hitting `Enter` fills the chosen file path directly into the dialog!
+  - **Copy File (`CF_HDROP`), Markdown Citation & Copy for AI**: right-click context menu adds native `CF_HDROP` file copy (paste straight into WeChat / WPS / Explorer), `复制为 Markdown 引用`, and `整理为「发给 AI」摘录` (automatically passed through Secret Firewall redaction).
+
+---
+
 ## [0.2.0] — 2026-12-23 (Aesthetic Overhaul, Master-Detail Reader & Smart Full-Disk Dual-Layer Index)
 
 ### Added
