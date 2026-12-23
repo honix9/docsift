@@ -12,14 +12,15 @@
 - **Excel / CSV True Column-Aligned Table View**: calculates East-Asian display width per column, formats sheets with ` │ ` separators and `───┼───` header rules, and switches aligned spreadsheets (`.xlsx`/`.xls`/`.xlsb`/`.ods`/`.et`/`.csv`/`.tsv`) to fixed-width 2:1 `NSimSun` with horizontal scrolling so columns stay razor-straight.
 - **PDF In-Page Match Bounding-Box Highlights**: dynamically invokes `pdfium.dll` (`FPDFText_LoadPage`, `FPDFText_FindStart`, `FPDFText_GetRect`, `FPDF_PageToDevice`) to paint translucent color-coded match boxes directly onto rendered PDF pages in `原页预览`.
 
-### 2. Chinese Precision & True Offline Persistent Vector Search
-- **Zero-Idle-RAM On-Demand Chinese Segmentation (`src/cjk_seg.rs`)**: static `.rodata` Chinese lexicon + Bidirectional Maximum Matching (BiMM) filters bigram cross-word-boundary false hits (e.g. searching `合作` no longer falsely matches `联合|作业`) with 0 B heap allocation at idle (`cjk_boundary_filter`, ON by default).
-- **Persistent Local SQLite Vector Store (`doc_vectors`) & True Hybrid Retrieval**: stores L2-normalized document embeddings inside `index.db` via strictly loopback-only local servers (Ollama `/api/embed` or `llama.cpp` `/v1/embeddings`), fusing BM25 + streamed SQLite vector recall via RRF so zero-keyword-overlap conceptual queries (e.g. `报销流程` → `费用审批办法`) work 100% offline.
-- **One-Click Settings & CLI**: added `探测连接` (live local Ollama/OpenAI model discovery), `构建向量库` background builder in Settings, and `wispseek embed` CLI command.
+### 2. True Contentless FTS5, Index-Time Chinese Precision & Async Local Vector Search
+- **True Contentless FTS5 (`content='', contentless_delete=1`)**: eliminates the duplicated `docs_content` shadow table completely while preserving native row deletions and automatic migration from legacy DBs — dramatically shrinking disk footprint on large full-disk indexes.
+- **Index-Time Chinese Word-Boundary Segmentation (`nfkc-cjk-seg-v2`, `src/cjk_seg.rs`)**: static `.rodata` Chinese lexicon + Bidirectional Maximum Matching (BiMM) eliminates bigram cross-word-boundary glue tokens (`联合作业` no longer falsely emits `合作`) directly at index time with 100% accurate pagination and 0 B idle heap RAM.
+- **Non-Blocking Asynchronous Persistent Vector Recall (`doc_vectors`)**: stores L2-normalized document embeddings inside `index.db` via strictly loopback-only local servers (Ollama `/api/embed` or `llama.cpp` `/v1/embeddings`); GUI displays instant BM25 results immediately and merges vector recall asynchronously off the UI thread (`WM_SEMANTIC_READY`) so slow embedding models never freeze typing.
+- **Memory Tuning & Tray Idle Trimming**: lowered SQLite `mmap_size` (32 MB) and `cache_size` (4 MB), plus automatic `PRAGMA shrink_memory` + working-set trim when hidden to the system tray.
 
 ### 3. Efficiency & Workflow Linkage
-- **Spotlight / Listary-Style Quick Launcher (`Alt+Q`)**: frameless Win11 rounded floating search bar centered on the active monitor (`Enter` open, `Ctrl+Enter` reveal folder, `Tab` expand seamlessly to full workbench, `Esc` / click-outside instant hide).
-- **Windows Open/Save File Dialog Linkage**: pressing `Alt+Q` while any Windows `#32770` Open/Save dialog is active automatically links to that dialog; pressing `Enter` fills the chosen file path straight into the dialog.
+- **Spotlight / Listary-Style Quick Launcher (`Alt+Q`)**: frameless Win11 rounded floating search bar centered on the active monitor with 90 ms debounce (`Enter` open, `Ctrl+Enter` reveal folder, `Tab` expand seamlessly to full workbench, `Esc` / click-outside instant hide).
+- **Overwrite-Safe Windows Open/Save File Dialog Linkage**: pressing `Alt+Q` while any Windows `#32770` Open/Save dialog is active automatically links to it — **Open dialogs** fill the file path directly, while **Save/Export dialogs** automatically navigate to the parent folder only to prevent accidental file overwrites!
 - **Copy File (`CF_HDROP`), Markdown Citation & Copy for AI**: right-click any hit to copy the actual file object (`Ctrl+V` straight into WeChat / WPS / Explorer), copy a clickable Markdown citation (`复制为 Markdown 引用`), or copy a structured Secret-Firewall-redacted excerpt (`整理为「发给 AI」摘录`).
 
 ---
@@ -28,7 +29,7 @@
 
 | Artifact | Size | SHA256 | Notes |
 |---|---:|---|---|
-| **`WispSeek-Setup-0.3.0-x64-Full.exe`** | 7.24 MB | `4f4b0d74c6c40c2fe12358c904bcb63ca930391c42a0a73daf2d9594894e8768` | Recommended Windows installer (bundles dynamic Apache-2.0 `pdfium.dll`) |
-| **`WispSeek-Setup-0.3.0-x64-Lite.exe`** | 4.49 MB | `67e8e0fb5f5b5423bb7e1d6d6ac76720a09d6342e395e6da06917b6370a3168f` | Zero external DLLs (`lopdf` + WinRT scanned PDF OCR) |
-| **`WispSeek-0.3.0-windows-x64-full-pdfium.zip`** | 9.03 MB | `16759d31de1981e3e400401031f9498e6afe3e2545995302d058d89d113c90b7` | Portable Full PDFium edition |
-| **`WispSeek-0.3.0-windows-x64-portable.zip`** | 5.23 MB | `e1cdbaeba7c63ffd383d93364b559902b00fe2c14d02b57f92dc98a0e99e2436` | Portable Lite edition |
+| **`WispSeek-Setup-0.3.0-x64-Full.exe`** | 7.25 MB | `fad9c0d2665cde4132d1f08987cf1dd5bead4efa62421eb766c1b2a105a3b58e` | Recommended Windows installer (bundles dynamic Apache-2.0 `pdfium.dll`) |
+| **`WispSeek-Setup-0.3.0-x64-Lite.exe`** | 4.50 MB | `af68f788e91a0e55ff9482dc62bf7f5502a2fa9cc5e61a6d8a0c28d571fdf9ce` | Zero external DLLs (`lopdf` + WinRT scanned PDF OCR) |
+| **`WispSeek-0.3.0-windows-x64-full-pdfium.zip`** | 9.04 MB | `a161272361f56335d6d182593412f1e9e50526515e7f74b1db65f55a09cf5340` | Portable Full PDFium edition |
+| **`WispSeek-0.3.0-windows-x64-portable.zip`** | 5.24 MB | `ff451b4bc7de262e3783b5a4e4c9ae697b8000252f8c094fe142ca067e1f7fc1` | Portable Lite edition |

@@ -598,8 +598,9 @@ fn pad_cell_display(cell: &str, target_w: usize, out: &mut String) {
     }
 }
 
-/// Formats tabular rows with true column alignment (` │ ` separators + `───┼───` header rule)
-/// tuned for fixed-width CJK fonts (`NSimSun` / `SimSun`).
+/// Formats tabular rows with true column alignment (` | ` separators + `-+-` header rule)
+/// tuned for fixed-width CJK fonts (`NSimSun` / `SimSun`) where ASCII `-`/`+`/`|` are exact 1-col
+/// and CJK glyphs are exact 2-col.
 pub fn format_aligned_table(rows: &[Vec<String>], max_col_width: usize) -> String {
     if rows.is_empty() {
         return String::new();
@@ -622,7 +623,7 @@ pub fn format_aligned_table(rows: &[Vec<String>], max_col_width: usize) -> Strin
     for (r_idx, row) in rows.iter().enumerate() {
         for (c, &col_w) in widths.iter().enumerate().take(col_count) {
             if c > 0 {
-                out.push_str(" │ ");
+                out.push_str(" | ");
             }
             let cell = row.get(c).map(String::as_str).unwrap_or("");
             if c + 1 == col_count {
@@ -635,10 +636,10 @@ pub fn format_aligned_table(rows: &[Vec<String>], max_col_width: usize) -> Strin
         if r_idx == 0 && rows.len() > 1 {
             for (c, &w) in widths.iter().enumerate() {
                 if c > 0 {
-                    out.push_str("─┼─");
+                    out.push_str("-+-");
                 }
                 for _ in 0..w.max(2) {
-                    out.push('─');
+                    out.push('-');
                 }
             }
             out.push('\n');

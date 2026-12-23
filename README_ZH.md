@@ -18,7 +18,7 @@
   <a href="THIRD_PARTY.md">第三方许可</a>
 </p>
 
-> **当前版本（`v0.1.0`）**：首个公开预览版，持续迭代中。核心索引、全文检索、Secret Firewall 密钥防火墙、离线 MCP Server 与 Windows 原生桌面端均已打通并通过自动化测试；中文分词增强与 `sqlite-vec` 本地持久化向量检索规划在 `v0.2.0`（详见文末[已知局限与路线图](#已知局限与路线图)）。
+> **当前版本（`v0.3.0`）**：纯本地 Windows 原生桌面全文检索工作台 + 离线 CLI/MCP。已实装真无冗余内容表 FTS5（`content='', contentless_delete=1`）、建索引阶段中文词边界分词、多关键词分色高亮、Excel/CSV 列对齐表格视图、PDF 原页命中框选、Spotlight 极速悬浮条（含防误覆盖的文件对话框联动）与可选本机回环向量混合检索。
 
 ---
 
@@ -32,7 +32,7 @@
 
 ## 核心特性
 
-- **极低常驻内存与轻巧体积**：纯 Rust 核心 + Windows 原生 Win32 界面（不依赖 Electron / WebView2）。在 Windows 11 x64 实测静置私有内存约 **~3 MB（PrivateBytes）**，工作集约 ~21 MB；安装包约 **4.3 MB（Lite 版）** / **7.0 MB（Full PDFium 版）**。
+- **极低常驻内存与轻巧体积**：纯 Rust 核心 + Windows 原生 Win32 界面（不依赖 Electron / WebView2）。安装包约 **4.5 MB（Lite 版）** / **7.2 MB（Full PDFium 版）**；隐藏至系统托盘时自动执行 `PRAGMA shrink_memory` 与工作集回收（常规目录静置约 ~5–15 MB，23 万+ 全盘索引活跃检索态私有内存约 ~25–55 MB）。
 - **护盘友好的存储与调度**：
   - 默认仅索引用户显式添加的白名单目录，并支持目录级 `.wispseekignore` 排除规则；
   - 采用无冗余正文表的 FTS5 设计（不把全量原文二次拷贝进数据库），命中后再按需回读生成预览片段；

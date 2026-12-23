@@ -18,7 +18,7 @@
   <a href="THIRD_PARTY.md">Third-Party Licenses</a>
 </p>
 
-> **Status (`v0.1.0`)**: Early public preview, actively developed. Core indexing, search, Secret Firewall, MCP server, and Windows GUI work end-to-end and pass automated tests, while CJK word segmentation and persistent vector search are scheduled for `v0.2.0` (see [Known Limitations & Roadmap](#known-limitations--roadmap)).
+> **Status (`v0.3.0`)**: Pure-local Windows desktop search workbench + offline CLI/MCP. Features true contentless FTS5 (`content='', contentless_delete=1`), index-time Chinese word segmentation, multi-color optical highlights, aligned Excel/CSV grid view, PDF in-page highlight boxes, Spotlight Quick Launcher with overwrite-safe file dialog sync, and optional local loopback vector search.
 
 ---
 
@@ -34,7 +34,7 @@
 
 WispSeek focuses on a practical combination that is rarely found in a single permissive open-source tool:
 
-- **Small footprint & low idle memory**: Pure Rust core (`rusqlite` bundled SQLite FTS5) + native Win32 UI (no Electron or WebView2). On Windows 11 x64, idle GUI memory measures around **~3 MB PrivateBytes** (~21 MB WorkingSet), with installers at **~4.3 MB (Lite)** or **~7.0 MB (Full with dynamic `pdfium.dll`)**.
+- **Small footprint & low idle memory**: Pure Rust core (`rusqlite` bundled SQLite FTS5) + native Win32 UI (no Electron or WebView2). Installers weigh **~4.5 MB (Lite)** or **~7.2 MB (Full with dynamic `pdfium.dll`)**; tray-idle memory trims automatically via `PRAGMA shrink_memory` + working-set trim (~5–15 MB on standard folders; ~25–55 MB PrivateBytes when actively browsing 230,000+ full-disk entries).
 - **Disk-friendly indexing**:
   - Whitelist root folders only (no unsolicited full-drive crawling) and per-directory `.wispseekignore` rules.
   - Contentless FTS5 design — does not duplicate raw document bodies in a separate `bodies` table; snippets are read on demand when displaying hits.

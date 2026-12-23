@@ -56,7 +56,8 @@ fn cjk_boundary_precision_filters_bigram_cross_word_false_hits() {
     let stats = store.scan().unwrap();
     assert_eq!(stats.indexed, 2);
 
-    // Default cjk_boundary_filter = true suppresses "联合作业" false hit!
+    // Index-time Chinese word segmentation (`nfkc-cjk-seg-v2`) eliminates cross-word bigram glue
+    // ("联合作业" -> ["联合", "作业"], never emitting "合作") across the entire document & pagination!
     assert!(store.cjk_boundary_filter());
     let res = store
         .search_filtered("合作", 20, 0, &SearchFilter::default())
@@ -69,13 +70,19 @@ fn cjk_boundary_precision_filters_bigram_cross_word_false_hits() {
     );
     assert!(res.hits[0].path.ends_with("战略合作协议.txt"));
 
-    // Turning off boundary filter still ranks genuine match first
-    store.set_cjk_boundary_filter(false).unwrap();
-    let res_all = store
-        .search_filtered("合作", 20, 0, &SearchFilter::default())
+    // Verify FTS5 `docs` table is genuinely contentless (`docs_content` shadow table does NOT exist!)
+    let conn = rusqlite::Connection::open(dir.join("index.db")).unwrap();
+    let has_content_shadow: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='docs_content'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(res_all.hits.len(), 2);
-    assert!(res_all.hits[0].path.ends_with("战略合作协议.txt"));
+    assert_eq!(
+        has_content_shadow, 0,
+        "Contentless FTS5 must not create docs_content shadow table"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -198,26 +205,28 @@ fn aligned_spreadsheet_and_csv_formatter_aligns_cjk_and_ascii_columns() {
     let lines: Vec<&str> = table.lines().collect();
     assert_eq!(lines.len(), 4, "Header + divider + 2 data rows");
     assert!(
-        lines[1].contains("─┼─"),
-        "Header rule must use box drawing divider"
+        lines[1].contains("-+-"),
+        "Header rule must align with | dividers"
     );
 
-    // Verify all '│' column dividers sit at the exact same display width column across rows!
+    // Verify all '|' column dividers and '+' header junction sit at the exact same display column!
     let bar_cols: Vec<usize> = [lines[0], lines[2], lines[3]]
         .iter()
         .map(|l| {
-            let before = l.split('│').next().unwrap();
+            let before = l.split('|').next().unwrap();
             str_display_width(before)
         })
         .collect();
+    let plus_col = str_display_width(lines[1].split('+').next().unwrap());
     assert_eq!(bar_cols[0], bar_cols[1]);
     assert_eq!(bar_cols[1], bar_cols[2]);
+    assert_eq!(bar_cols[0], plus_col);
 
     let csv_table =
         format_csv_as_aligned_table("名称,金额,备注\n合同A,300,\"含税,已签\"\n", ',', 100);
     assert!(csv_table.contains("合同A"));
     assert!(csv_table.contains("含税,已签"));
-    assert!(csv_table.contains("─┼─"));
+    assert!(csv_table.contains("-+-"));
 }
 
 #[test]

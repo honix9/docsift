@@ -5,7 +5,7 @@ use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
 /// Version identifier stored in `meta.tokenizer_version` to guarantee index/query parity.
-pub const TOKENIZER_VERSION: &str = "nfkc-cjk-bigram-v1";
+pub const TOKENIZER_VERSION: &str = "nfkc-cjk-seg-v2";
 
 /// Maximum length of a single buffered run before flushing to avoid pathological tokens.
 const MAX_BUFFER_CHARS: usize = 64;
@@ -647,12 +647,8 @@ pub fn tokenize(text: &str) -> Vec<String> {
             if buf.len() == 1 {
                 tokens.push(buf[0].to_string());
             } else {
-                for pair in buf.windows(2) {
-                    let mut gram = String::with_capacity(pair[0].len_utf8() + pair[1].len_utf8());
-                    gram.push(pair[0]);
-                    gram.push(pair[1]);
-                    tokens.push(gram);
-                }
+                let run: String = buf.iter().collect();
+                tokens.extend(crate::cjk_seg::segment_cjk_for_fts(&run));
             }
         } else {
             let word: String = buf.iter().flat_map(|c| c.to_lowercase()).collect();
@@ -855,19 +851,24 @@ mod tests {
 
     #[test]
     fn tokenizes_cjk_into_bigrams_matching_substrings() {
+        // Known adjacent words segment cleanly without cross-word glue tokens ("器学" suppressed)
         let toks = tokenize("机器学习");
-        assert_eq!(toks, vec!["机器", "器学", "学习"]);
+        assert_eq!(toks, vec!["机器", "学习"]);
         let query = tokenize("学习");
         assert_eq!(query, vec!["学习"]);
         assert!(toks.contains(&query[0]));
         assert_eq!(tokenize("单"), vec!["单"]);
+        // Out-of-vocabulary proper nouns emit single chars matched adjacently via FTS5 phrase
+        assert_eq!(tokenize("丹东港"), vec!["丹", "东", "港"]);
+        // Cross-word false hit eliminated at index time: "联合作业" -> ["联合", "作业"] (no "合作")
+        assert_eq!(tokenize("联合作业"), vec!["联合", "作业"]);
     }
 
     #[test]
     fn separates_mixed_cjk_and_western_runs() {
         assert_eq!(
             tokenize("Rust机器学习2026版"),
-            vec!["rust", "机器", "器学", "学习", "2026", "版"]
+            vec!["rust", "机器", "学习", "2026", "版"]
         );
     }
 

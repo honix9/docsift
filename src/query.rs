@@ -577,11 +577,11 @@ fn collect_highlight_terms(node: &AstNode, out: &mut Vec<String>) {
     match node {
         AstNode::Term { text, .. } => {
             let trimmed = text.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
                 out.push(trimmed.to_string());
             }
             for tok in tokenize(trimmed) {
-                if !out.contains(&tok) {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(&tok)) {
                     out.push(tok);
                 }
             }
@@ -661,7 +661,7 @@ mod tests {
         assert_eq!(phrase.positive.as_deref(), Some("\"alpha beta\""));
 
         let cjk = compile_query("机器学习").expect("cjk");
-        assert_eq!(cjk.positive.as_deref(), Some("\"机器 器学 学习\""));
+        assert_eq!(cjk.positive.as_deref(), Some("\"机器 学习\""));
 
         let sub = compile_query("学习").expect("cjk 2-char");
         assert_eq!(sub.positive.as_deref(), Some("\"学习\""));

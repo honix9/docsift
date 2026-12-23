@@ -33,13 +33,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClassNameW,
     GetClientRect, GetCursorPos, GetDlgItem, GetForegroundWindow, GetWindowTextLengthW,
-    GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_WNDPROC, IDC_ARROW,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETFONT, WM_SETTEXT, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetWindowTextW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_WNDPROC,
+    IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_PAINT, WM_SETFONT, WM_SETTEXT, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use wispseek::index::{SearchFilter, SearchHit, SortOrder, Store};
 use wispseek::query::compile_query;
@@ -48,6 +48,7 @@ use crate::gfx::Gdip;
 use crate::theme::{file_badge, palette, Palette};
 
 const ID_QL_EDIT: usize = 9001;
+const TIMER_QL_DEBOUNCE: usize = 9002;
 const EM_SETCUEBANNER_VAL: u32 = 0x1501;
 const EM_SETSEL_VAL: u32 = 0x00B1;
 const WA_INACTIVE: usize = 0;
@@ -64,6 +65,8 @@ pub struct FileDialogTarget {
     pub dlg_hwnd: HWND,
     pub edit_hwnd: HWND,
     pub title: String,
+    /// True for Save/Export dialogs: navigates to parent folder only to avoid accidental overwrite!
+    pub is_save_dialog: bool,
 }
 
 /// Payload handed back to the main window when expanding or opening a file from Quick Launcher.
@@ -190,11 +193,29 @@ pub unsafe fn detect_foreground_file_dialog(
     }
     let edit_hwnd = find_dialog_filename_edit(fg)?;
     let title = read_window_text(fg);
+    let ok_btn = GetDlgItem(fg, 1);
+    let ok_text = if !ok_btn.is_null() {
+        read_window_text(ok_btn)
+    } else {
+        String::new()
+    };
+    let is_save_dialog = is_save_dialog_title_or_button(&title, &ok_text);
     Some(FileDialogTarget {
         dlg_hwnd: fg,
         edit_hwnd,
         title,
+        is_save_dialog,
     })
+}
+
+fn is_save_dialog_title_or_button(title: &str, ok_btn_text: &str) -> bool {
+    let combined = format!("{} {}", title.to_lowercase(), ok_btn_text.to_lowercase());
+    let clean = combined.replace('&', "");
+    clean.contains("save")
+        || clean.contains("export")
+        || clean.contains("保存")
+        || clean.contains("另存")
+        || clean.contains("导出")
 }
 
 unsafe fn find_dialog_filename_edit(dlg: HWND) -> Option<HWND> {
@@ -217,6 +238,9 @@ unsafe fn find_dialog_filename_edit(dlg: HWND) -> Option<HWND> {
 }
 
 /// Fills a captured Windows Open/Save file dialog with `raw_path` and confirms navigation.
+///
+/// Safety rule: for Save/Export dialogs (`is_save_dialog == true`), ONLY the parent folder
+/// path is filled so Windows navigates to that folder without ever overwriting an existing file!
 pub unsafe fn fill_file_dialog(target: &FileDialogTarget, raw_path: &str) -> bool {
     if IsWindow(target.dlg_hwnd) == 0 || IsWindow(target.edit_hwnd) == 0 {
         return false;
@@ -229,11 +253,26 @@ pub unsafe fn fill_file_dialog(target: &FileDialogTarget, raw_path: &str) -> boo
     if real_path.is_empty() {
         return false;
     }
+    let path_to_fill = if target.is_save_dialog {
+        let p = Path::new(real_path);
+        if p.is_dir() {
+            real_path.to_string()
+        } else {
+            p.parent()
+                .map(|par| par.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        }
+    } else {
+        real_path.to_string()
+    };
+    if path_to_fill.is_empty() {
+        return false;
+    }
     SetForegroundWindow(target.dlg_hwnd);
-    let wide = to_wide(real_path);
+    let wide = to_wide(&path_to_fill);
     SendMessageW(target.edit_hwnd, WM_SETTEXT, 0, wide.as_ptr() as isize);
     SetFocus(target.edit_hwnd);
-    // Post IDOK (1) command to confirm selection / jump to directory
+    // Open dialog: opens/selects file; Save dialog with folder path: safely navigates into folder!
     PostMessageW(target.dlg_hwnd, WM_COMMAND, 1, 0);
     true
 }
@@ -580,6 +619,7 @@ unsafe fn run_quick_search() {
     let t0 = std::time::Instant::now();
     let filter = SearchFilter {
         sort_by: SortOrder::Relevance,
+        skip_vector_recall: true,
         ..SearchFilter::default()
     };
     let hl_terms = compile_query(trimmed)
@@ -875,7 +915,19 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
                 right: cw - dip(18, d),
                 bottom: banner_rc.bottom,
             };
-            let b_label = if st.en {
+            let b_label = if dlg.is_save_dialog {
+                if st.en {
+                    format!(
+                        "↗ Linked to Save Dialog ({}) · Enter jumps to folder (overwrite-safe)",
+                        dlg.title
+                    )
+                } else {
+                    format!(
+                        "↗ 已联动保存对话框（{}）· Enter 跳转到所在目录（防误覆盖）",
+                        dlg.title
+                    )
+                }
+            } else if st.en {
                 format!(
                     "↗ Linked to File Dialog ({}) · Press Enter to fill path",
                     dlg.title
@@ -1159,6 +1211,13 @@ unsafe extern "system" fn ql_wnd_proc(
             let id = wparam & 0xFFFF;
             let code = ((wparam >> 16) & 0xFFFF) as u32;
             if id == ID_QL_EDIT && code == EN_CHANGE {
+                SetTimer(hwnd, TIMER_QL_DEBOUNCE, 90, None);
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_QL_DEBOUNCE {
+                KillTimer(hwnd, TIMER_QL_DEBOUNCE);
                 run_quick_search();
             }
             0

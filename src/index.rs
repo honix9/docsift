@@ -56,8 +56,8 @@ const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA temp_store=MEMORY;
-PRAGMA cache_size=-16000;
-PRAGMA mmap_size=268435456;
+PRAGMA cache_size=-4000;
+PRAGMA mmap_size=33554432;
 PRAGMA busy_timeout=30000;
 
 CREATE TABLE IF NOT EXISTS meta(
@@ -106,6 +106,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(
   path UNINDEXED,
   name_tokens,
   tokens,
+  content='',
+  contentless_delete=1,
   tokenize='unicode61'
 );
 
@@ -340,6 +342,9 @@ pub struct SearchFilter {
     pub regex_mode: bool,
     /// When true and a local loopback semantic endpoint is configured, reranks top BM25 hits via RRF.
     pub semantic_rerank: bool,
+    /// When true, skips synchronous persistent vector recall inside `search_filtered`
+    /// so GUI callers can execute vector fusion asynchronously without blocking the UI thread.
+    pub skip_vector_recall: bool,
     /// Result ordering.
     pub sort_by: SortOrder,
 }
@@ -524,6 +529,7 @@ pub struct Store {
     enabled_formats: EnabledFormats,
     scan_config: ScanConfig,
     tokenizer_mismatch: bool,
+    migrated_needs_rebuild: bool,
     worker_exe: Option<PathBuf>,
     subproc_timeout: std::time::Duration,
 }
@@ -556,7 +562,7 @@ impl Store {
         conn.execute_batch(SCHEMA_SQL).map_err(|err| {
             AppError::with_source(ErrorKind::Internal, "initialize sqlite schema", err)
         })?;
-        migrate_schema_if_needed(&conn)?;
+        let migrated_fts = migrate_schema_if_needed(&conn)?;
 
         let existing_ver: Option<String> = conn
             .query_row(
@@ -569,6 +575,7 @@ impl Store {
                 AppError::with_source(ErrorKind::Internal, "read tokenizer version", err)
             })?;
 
+        let mut migrated_needs_rebuild = migrated_fts;
         let tokenizer_mismatch = match existing_ver {
             None => {
                 conn.execute(
@@ -580,11 +587,25 @@ impl Store {
                 })?;
                 false
             }
-            Some(ver) => ver != TOKENIZER_VERSION,
+            Some(ver) if ver != TOKENIZER_VERSION => {
+                upgrade_docs_to_contentless(&conn)?;
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES('tokenizer_version', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [TOKENIZER_VERSION],
+                )
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "update tokenizer version", err)
+                })?;
+                migrated_needs_rebuild = true;
+                false
+            }
+            Some(_) => false,
         };
 
         let _ = conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '2')",
+            "INSERT INTO meta(key, value) VALUES('schema_version', '3') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
         );
 
@@ -599,6 +620,7 @@ impl Store {
             enabled_formats: EnabledFormats::default(),
             scan_config: ScanConfig::default(),
             tokenizer_mismatch,
+            migrated_needs_rebuild,
             worker_exe: current_worker_executable(),
             subproc_timeout: DEFAULT_SUBPROC_TIMEOUT,
         };
@@ -699,6 +721,92 @@ impl Store {
     /// Returns the database path or label string.
     pub fn db_path(&self) -> &str {
         &self.db_label
+    }
+
+    /// Reports whether opening this DB triggered an automatic schema/tokenizer upgrade requiring a rebuild scan.
+    pub fn migrated_needs_rebuild(&self) -> bool {
+        self.migrated_needs_rebuild
+    }
+
+    /// Releases idle SQLite page-cache memory back to the OS (called when hiding GUI to tray).
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
+    /// Performs asynchronous-friendly persistent vector recall + RRF merge against an existing BM25 hit list.
+    pub fn fuse_with_persistent_vectors(
+        &self,
+        query: &str,
+        bm25_hits: Vec<SearchHit>,
+        limit: usize,
+        filter: &SearchFilter,
+    ) -> Result<Option<(Vec<SearchHit>, usize)>, String> {
+        let Some(sem_cfg) = self.semantic_config() else {
+            return Ok(None);
+        };
+        let has_vecs = self
+            .vector_stats(Some(&sem_cfg.model))
+            .map(|(v, _)| v > 0)
+            .unwrap_or(false);
+        if !has_vecs {
+            return Ok(None);
+        }
+        let vec_hits = self.search_persistent_vectors(query.trim(), &sem_cfg, filter, 30)?;
+        if vec_hits.is_empty() {
+            return Ok(None);
+        }
+
+        const RRF_K: f64 = 60.0;
+        let mut rrf_scores: HashMap<i64, f64> = HashMap::new();
+        let mut by_id: HashMap<i64, SearchHit> = HashMap::new();
+        for (rank, h) in bm25_hits.into_iter().enumerate() {
+            *rrf_scores.entry(h.id).or_insert(0.0) += 1.0 / (RRF_K + (rank + 1) as f64);
+            by_id.insert(h.id, h);
+        }
+        let mut newly_recalled = 0usize;
+        for (rank, (vid, vpath, _sim)) in vec_hits.into_iter().enumerate() {
+            *rrf_scores.entry(vid).or_insert(0.0) += 1.0 / (RRF_K + (rank + 1) as f64);
+            if let std::collections::hash_map::Entry::Vacant(e) = by_id.entry(vid) {
+                let (size, mtime) = self
+                    .conn
+                    .query_row(
+                        "SELECT size, mtime FROM files WHERE id = ?1",
+                        [vid],
+                        |row| Ok((row.get::<_, i64>(0)?.max(0) as u64, row.get::<_, f64>(1)?)),
+                    )
+                    .unwrap_or((0, 0.0));
+                let excerpt = read_excerpt_for_embedding(
+                    Path::new(&vpath),
+                    self.worker_exe.as_deref(),
+                    self.subproc_timeout,
+                );
+                let (clean_ex, _) = crate::secrets::redact_secrets(&excerpt);
+                let snippet: String = clean_ex.trim().chars().take(180).collect();
+                let media = self.get_media_meta(vid).ok().flatten();
+                e.insert(SearchHit {
+                    id: vid,
+                    path: vpath,
+                    size,
+                    mtime,
+                    score: 0.0,
+                    snippet,
+                    width: media.as_ref().map(|m| m.width),
+                    height: media.as_ref().map(|m| m.height),
+                    taken_at: media.and_then(|m| m.taken_at),
+                });
+                newly_recalled += 1;
+            }
+        }
+        let mut fused: Vec<SearchHit> = by_id
+            .into_iter()
+            .map(|(id, mut h)| {
+                h.score = -rrf_scores.get(&id).copied().unwrap_or(0.0);
+                h
+            })
+            .collect();
+        fused.sort_by(|a, b| a.score.total_cmp(&b.score));
+        fused.truncate(limit.clamp(1, 200));
+        Ok(Some((fused, newly_recalled)))
     }
 
     /// Reports whether the database was built with a different tokenizer version.
@@ -883,7 +991,7 @@ impl Store {
             AppError::with_source(ErrorKind::Internal, "begin reset transaction", err)
         })?;
         tx.execute_batch(
-            "DELETE FROM docs; DELETE FROM media_meta; DELETE FROM doc_vectors; DELETE FROM files;",
+            "INSERT INTO docs(docs) VALUES('delete-all'); DELETE FROM media_meta; DELETE FROM doc_vectors; DELETE FROM files;",
         )
         .map_err(|err| AppError::with_source(ErrorKind::Internal, "clear index tables", err))?;
         tx.commit().map_err(|err| {
@@ -1804,16 +1912,13 @@ impl Store {
             Some(compile_query(&effective_query).map_err(SearchError::BadQuery)?)
         };
 
-        let needs_files_join = has_ext_group
-            || !all_exts.is_empty()
-            || norm_path_sub.is_some()
-            || eff_filter.min_mtime.is_some()
-            || eff_filter.max_mtime.is_some()
-            || eff_filter.min_size.is_some()
-            || eff_filter.max_size.is_some()
-            || compiled_opt.is_none()
-            || !matches!(eff_filter.sort_by, SortOrder::Relevance);
+        let has_positive = compiled_opt
+            .as_ref()
+            .and_then(|c| c.positive.as_ref())
+            .is_some();
 
+        // Contentless FTS5 (`content=''`) only supports reading `docs` via `MATCH`,
+        // so queries without a positive MATCH clause scan `files f JOIN docs_docsize ds`.
         let mut clauses: Vec<String> = Vec::new();
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -1843,7 +1948,7 @@ impl Store {
                         neg.clone()
                     };
                     clauses.push(
-                        "docs.rowid NOT IN (SELECT rowid FROM docs WHERE docs MATCH ?)".to_string(),
+                        "f.id NOT IN (SELECT rowid FROM docs WHERE docs MATCH ?)".to_string(),
                     );
                     params_vec.push(rusqlite::types::Value::Text(neg_expr));
                 }
@@ -1899,12 +2004,13 @@ impl Store {
             params_vec.push(rusqlite::types::Value::Integer(mh as i64));
         }
 
-        let mut from_clause = String::from("FROM docs");
-        if needs_files_join {
-            from_clause.push_str(" JOIN files f ON f.id = docs.rowid");
-        }
+        let mut from_clause = if has_positive {
+            String::from("FROM docs JOIN files f ON f.id = docs.rowid")
+        } else {
+            String::from("FROM files f JOIN docs_docsize ds ON ds.id = f.id")
+        };
         if has_media_filter {
-            from_clause.push_str(" JOIN media_meta m ON m.file_id = docs.rowid");
+            from_clause.push_str(" JOIN media_meta m ON m.file_id = f.id");
         }
 
         let where_sql = clauses.join(" AND ");
@@ -1923,10 +2029,6 @@ impl Store {
                 ))
             })?;
 
-        let has_positive = compiled_opt
-            .as_ref()
-            .and_then(|c| c.positive.as_ref())
-            .is_some();
         let score_expr = if has_positive {
             "bm25(docs, 0.0, 4.0, 1.0)"
         } else {
@@ -1936,10 +2038,8 @@ impl Store {
             SortOrder::Relevance => {
                 if has_positive {
                     "score ASC"
-                } else if needs_files_join {
-                    "f.mtime DESC, docs.rowid DESC"
                 } else {
-                    "docs.rowid DESC"
+                    "f.mtime DESC, f.id DESC"
                 }
             }
             SortOrder::MtimeDesc => "f.mtime DESC, score ASC",
@@ -1948,7 +2048,7 @@ impl Store {
         };
 
         let select_sql = format!(
-            "SELECT docs.rowid AS id, docs.path AS path, {score_expr} AS score \
+            "SELECT f.id AS id, f.path AS path, {score_expr} AS score \
              {from_clause} WHERE {where_sql} ORDER BY {order_expr} LIMIT ? OFFSET ?"
         );
 
@@ -2032,148 +2132,51 @@ impl Store {
             });
         }
 
-        // Stage 2: On-demand zero-idle-RAM Chinese word-boundary precision scoring & glue filtering
+        // Stage 2: Exact Chinese word-boundary relevance boost (index-time `nfkc-cjk-seg-v2`
+        // already eliminates bigram glue false hits across the entire document without distorting pagination).
         let cjk_terms: Vec<&str> = highlight_terms
             .iter()
             .map(|t| t.trim_end_matches('*'))
             .filter(|t| is_boundary_checkable_cjk_term(t))
             .collect();
-        let mut filtered_out = 0usize;
-        if !cjk_terms.is_empty() && !eff_filter.name_only {
-            let mut refined: Vec<SearchHit> = Vec::with_capacity(hits.len());
-            for mut hit in hits {
+        if self.cjk_boundary_filter
+            && !cjk_terms.is_empty()
+            && !eff_filter.name_only
+            && matches!(eff_filter.sort_by, SortOrder::Relevance)
+        {
+            for hit in &mut hits {
                 let fname = Path::new(&hit.path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(&hit.path);
-                let mut any_exact = false;
-                let mut all_cross_boundary = true;
-                let mut saw_checked_term = false;
-                for &term in &cjk_terms {
-                    let k_name = classify_cjk_match(term, fname);
-                    let k_snip = classify_cjk_match(term, &hit.snippet);
-                    if k_name == CjkMatchKind::ExactWord || k_snip == CjkMatchKind::ExactWord {
-                        any_exact = true;
-                        all_cross_boundary = false;
-                        saw_checked_term = true;
-                    } else if k_name == CjkMatchKind::CrossBoundary
-                        || k_snip == CjkMatchKind::CrossBoundary
-                    {
-                        saw_checked_term = true;
-                    } else if k_name == CjkMatchKind::Ambiguous || k_snip == CjkMatchKind::Ambiguous
-                    {
-                        all_cross_boundary = false;
-                        saw_checked_term = true;
-                    }
+                let any_exact = cjk_terms.iter().any(|&term| {
+                    classify_cjk_match(term, fname) == CjkMatchKind::ExactWord
+                        || classify_cjk_match(term, &hit.snippet) == CjkMatchKind::ExactWord
+                });
+                if any_exact {
+                    hit.score -= 1.5;
                 }
-                if self.cjk_boundary_filter && saw_checked_term && all_cross_boundary && !any_exact
-                {
-                    filtered_out += 1;
-                    continue;
-                }
-                if matches!(eff_filter.sort_by, SortOrder::Relevance) {
-                    if any_exact {
-                        hit.score -= 1.5;
-                    } else if saw_checked_term && all_cross_boundary {
-                        hit.score += 3.0;
-                    }
-                }
-                refined.push(hit);
             }
-            if matches!(eff_filter.sort_by, SortOrder::Relevance) {
-                refined.sort_by(|a, b| a.score.total_cmp(&b.score));
-            }
-            hits = refined;
+            hits.sort_by(|a, b| a.score.total_cmp(&b.score));
         }
 
         // Stage 3: True Hybrid Retrieval (BM25 + Persistent Local SQLite Vector Recall + RRF Fusion)
-        let mut adj_total = (total.max(0) as usize).saturating_sub(filtered_out);
-        if matches!(eff_filter.sort_by, SortOrder::Relevance)
+        let mut adj_total = total.max(0) as usize;
+        if !eff_filter.skip_vector_recall
+            && matches!(eff_filter.sort_by, SortOrder::Relevance)
             && offset == 0
             && !eff_filter.name_only
             && !effective_query.trim().is_empty()
         {
             if let Some(sem_cfg) = self.semantic_config() {
-                let has_persisted_vecs = self
-                    .vector_stats(Some(&sem_cfg.model))
-                    .map(|(v, _)| v > 0)
-                    .unwrap_or(false);
-
-                if has_persisted_vecs {
-                    if let Ok(vec_hits) = self.search_persistent_vectors(
-                        effective_query.trim(),
-                        &sem_cfg,
-                        &eff_filter,
-                        30,
-                    ) {
-                        if !vec_hits.is_empty() {
-                            const RRF_K: f64 = 60.0;
-                            let mut rrf_scores: HashMap<i64, f64> = HashMap::new();
-                            let mut by_id: HashMap<i64, SearchHit> = HashMap::new();
-
-                            for (rank, h) in hits.into_iter().enumerate() {
-                                *rrf_scores.entry(h.id).or_insert(0.0) +=
-                                    1.0 / (RRF_K + (rank + 1) as f64);
-                                by_id.insert(h.id, h);
-                            }
-
-                            let mut newly_recalled = 0usize;
-                            for (rank, (vid, vpath, _sim)) in vec_hits.into_iter().enumerate() {
-                                *rrf_scores.entry(vid).or_insert(0.0) +=
-                                    1.0 / (RRF_K + (rank + 1) as f64);
-                                if let std::collections::hash_map::Entry::Vacant(e) =
-                                    by_id.entry(vid)
-                                {
-                                    let (size, mtime) = self
-                                        .conn
-                                        .query_row(
-                                            "SELECT size, mtime FROM files WHERE id = ?1",
-                                            [vid],
-                                            |row| {
-                                                Ok((
-                                                    row.get::<_, i64>(0)?.max(0) as u64,
-                                                    row.get::<_, f64>(1)?,
-                                                ))
-                                            },
-                                        )
-                                        .unwrap_or((0, 0.0));
-                                    let excerpt = read_excerpt_for_embedding(
-                                        Path::new(&vpath),
-                                        self.worker_exe.as_deref(),
-                                        self.subproc_timeout,
-                                    );
-                                    let (clean_ex, _) = crate::secrets::redact_secrets(&excerpt);
-                                    let snippet: String =
-                                        clean_ex.trim().chars().take(180).collect();
-                                    let media = self.get_media_meta(vid).ok().flatten();
-                                    e.insert(SearchHit {
-                                        id: vid,
-                                        path: vpath,
-                                        size,
-                                        mtime,
-                                        score: 0.0,
-                                        snippet,
-                                        width: media.as_ref().map(|m| m.width),
-                                        height: media.as_ref().map(|m| m.height),
-                                        taken_at: media.and_then(|m| m.taken_at),
-                                    });
-                                    newly_recalled += 1;
-                                }
-                            }
-
-                            let mut fused: Vec<SearchHit> = by_id
-                                .into_iter()
-                                .map(|(id, mut h)| {
-                                    h.score = -rrf_scores.get(&id).copied().unwrap_or(0.0);
-                                    h
-                                })
-                                .collect();
-                            fused.sort_by(|a, b| a.score.total_cmp(&b.score));
-                            fused.truncate(eff_limit);
-                            adj_total = adj_total.saturating_add(newly_recalled).max(fused.len());
-                            hits = fused;
-                        }
-                    }
+                if let Ok(Some((fused, newly_recalled))) = self.fuse_with_persistent_vectors(
+                    effective_query.trim(),
+                    hits.clone(),
+                    eff_limit,
+                    &eff_filter,
+                ) {
+                    adj_total = adj_total.saturating_add(newly_recalled).max(fused.len());
+                    hits = fused;
                 } else if eff_filter.semantic_rerank && hits.len() > 1 {
                     if let Ok(reranked) = rerank_hits_rrf(query, &hits, &sem_cfg) {
                         hits = reranked;
@@ -2296,7 +2299,7 @@ impl Store {
         let from_sql = if has_residual {
             "FROM docs JOIN files f ON f.id = docs.rowid"
         } else {
-            "FROM files f JOIN docs ON docs.rowid = f.id"
+            "FROM files f JOIN docs_docsize ds ON ds.id = f.id"
         };
         let where_sql = clauses.join(" AND ");
         let cand_sql = format!(
@@ -2796,7 +2799,7 @@ impl Store {
             indexed: count("SELECT COUNT(*) FROM files WHERE status = 0")?,
             skipped: count("SELECT COUNT(*) FROM files WHERE status = 1")?,
             errors: count("SELECT COUNT(*) FROM files WHERE status = 2")?,
-            docs: count("SELECT COUNT(*) FROM docs")?,
+            docs: count("SELECT COUNT(*) FROM docs_docsize")?,
             tokenizer_version,
             on_battery: query_power_state().on_battery,
             semantic_configured: self.semantic_config().is_some(),
@@ -3253,7 +3256,7 @@ impl Store {
                 .prepare(
                     "SELECT f.id, f.path FROM files f \
                      WHERE f.status != 0 AND f.path NOT LIKE '%!/%' \
-                     AND NOT EXISTS (SELECT 1 FROM docs d WHERE d.rowid = f.id)",
+                     AND NOT EXISTS (SELECT 1 FROM docs_docsize d WHERE d.id = f.id)",
                 )
                 .map_err(|err| {
                     AppError::with_source(
@@ -3317,7 +3320,23 @@ struct PrepareOptions {
     subproc_timeout: std::time::Duration,
 }
 
-fn migrate_schema_if_needed(conn: &Connection) -> Result<(), AppError> {
+fn upgrade_docs_to_contentless(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS docs;
+         CREATE VIRTUAL TABLE docs USING fts5(
+           path UNINDEXED,
+           name_tokens,
+           tokens,
+           content='',
+           contentless_delete=1,
+           tokenize='unicode61'
+         );
+         DELETE FROM files;",
+    )
+    .map_err(|err| AppError::with_source(ErrorKind::Internal, "upgrade docs to contentless", err))
+}
+
+fn migrate_schema_if_needed(conn: &Connection) -> Result<bool, AppError> {
     let mut existing_cols = HashSet::new();
     {
         let mut stmt = conn.prepare("PRAGMA table_info(files)").map_err(|err| {
@@ -3368,7 +3387,25 @@ fn migrate_schema_if_needed(conn: &Connection) -> Result<(), AppError> {
             [],
         );
     }
-    Ok(())
+
+    // Upgrade legacy non-contentless FTS5 `docs` table to true `content='', contentless_delete=1`
+    let docs_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'docs'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let mut migrated_fts = false;
+    if let Some(ddl) = docs_sql {
+        let low = ddl.to_ascii_lowercase();
+        if !low.contains("content=''") || !low.contains("contentless_delete") {
+            upgrade_docs_to_contentless(conn)?;
+            migrated_fts = true;
+        }
+    }
+    Ok(migrated_fts)
 }
 
 fn normalize_exclusion_value(kind: &str, value: &str) -> Result<String, AppError> {

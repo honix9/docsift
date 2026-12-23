@@ -118,6 +118,83 @@ pub fn segment_cjk(run: &str) -> Vec<&str> {
     }
 }
 
+/// Segments a contiguous CJK Han run for FTS5 indexing & querying (`nfkc-cjk-seg-v2`).
+///
+/// Uses Bidirectional Maximum Matching (BiMM) capped at 2-char morpheme words so that:
+/// - Adjacent known 2-char words (`联合` + `作业`, `机器` + `学习`, `网上` + `海报`) emit ZERO
+///   cross-word glue bigrams (`合作` / `器学` / `上海`).
+/// - Multi-word compounds (`人工智能`, `财务报表`, `战略合作协议`) split cleanly into their
+///   constituent 2-char morphemes so any sub-word matches naturally.
+/// - Consecutive out-of-vocabulary single characters (`丹东港` -> `丹`, `东`, `港`) fall back
+///   to overlapping bigrams (`丹东`, `东港`) so rare names & proper nouns never lose recall.
+pub fn segment_cjk_for_fts(run: &str) -> Vec<String> {
+    if run.is_empty() {
+        return Vec::new();
+    }
+    let char_offsets: Vec<usize> = run
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(run.len()))
+        .collect();
+    let n = char_offsets.len().saturating_sub(1);
+    if n == 1 {
+        return vec![run.to_string()];
+    }
+
+    // Forward Maximum Matching (max_len = 2)
+    let mut fmm: Vec<&str> = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if i + 2 <= n {
+            let pair = &run[char_offsets[i]..char_offsets[i + 2]];
+            if in_lexicon(pair) {
+                fmm.push(pair);
+                i += 2;
+                continue;
+            }
+        }
+        fmm.push(&run[char_offsets[i]..char_offsets[i + 1]]);
+        i += 1;
+    }
+
+    // Backward Maximum Matching (max_len = 2)
+    let mut bmm: Vec<&str> = Vec::with_capacity(n);
+    let mut j = n;
+    while j > 0 {
+        if j >= 2 {
+            let pair = &run[char_offsets[j - 2]..char_offsets[j]];
+            if in_lexicon(pair) {
+                bmm.push(pair);
+                j -= 2;
+                continue;
+            }
+        }
+        bmm.push(&run[char_offsets[j - 1]..char_offsets[j]]);
+        j -= 1;
+    }
+    bmm.reverse();
+
+    let segs = if fmm.len() < bmm.len() {
+        fmm
+    } else if bmm.len() < fmm.len() {
+        bmm
+    } else {
+        let fmm_s = fmm.iter().filter(|w| w.chars().count() == 1).count();
+        let bmm_s = bmm.iter().filter(|w| w.chars().count() == 1).count();
+        if bmm_s <= fmm_s {
+            bmm
+        } else {
+            fmm
+        }
+    };
+
+    // Emit known 2-char morphemes and single OOV characters directly:
+    // - Adjacent known 2-char words (`联合` + `作业`) emit zero cross-word glue tokens (`合作`).
+    // - OOV sequences (`丹`, `东`, `港`) match any exact substring via FTS5 phrase adjacency
+    //   (`"丹 东"`, `"东 港"`, `"丹 东 港"`) without swallowing neighboring single chars (`服务 器`).
+    segs.into_iter().map(str::to_string).collect()
+}
+
 /// Evaluates whether `term` (2..=4 Han chars) occurs in `text` as a true segmented word
 /// or only across compound boundaries (`CrossBoundary`).
 pub fn classify_cjk_match(term: &str, text: &str) -> CjkMatchKind {

@@ -392,7 +392,10 @@ mod win_gui {
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const WM_SCAN_DONE: u32 = WM_APP + 2;
     const WM_VEC_BUILD_DONE: u32 = WM_APP + 8;
+    const WM_SEMANTIC_READY: u32 = WM_APP + 9;
     const CF_HDROP_VAL: u32 = 15;
+
+    type SemanticPendingSlot = Arc<Mutex<Option<(u64, Vec<SearchHit>, usize)>>>;
 
     const PREVIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
     const MAX_GUI_HITS: usize = 10_000;
@@ -546,6 +549,8 @@ mod win_gui {
         splitter_x: i32,
         quick_launcher_mode: bool,
         vec_build_msg: Arc<Mutex<String>>,
+        search_gen: u64,
+        semantic_pending: SemanticPendingSlot,
         search_focused: bool,
         hovered_ctrl: HWND,
         hovered_row: i32,
@@ -919,6 +924,7 @@ mod win_gui {
             .flatten()
             .map(|s| s != "0" && s != "false")
             .unwrap_or(true);
+        let needs_migration_rebuild = store.migrated_needs_rebuild();
         let (init_indexed, init_docs, init_roots) = store
             .status()
             .map(|s| (s.indexed, s.docs, s.roots.len()))
@@ -1591,6 +1597,8 @@ mod win_gui {
                     splitter_x: 420,
                     quick_launcher_mode: init_quick_launcher,
                     vec_build_msg: Arc::new(Mutex::new(String::new())),
+                    search_gen: 0,
+                    semantic_pending: Arc::new(Mutex::new(None)),
                     search_focused: true,
                     hovered_ctrl: null_mut(),
                     hovered_row: -1,
@@ -1662,6 +1670,15 @@ mod win_gui {
             layout_controls(hwnd);
             if let Some(ref dir_path) = initial_path {
                 apply_initial_path_filter(dir_path);
+            }
+            if needs_migration_rebuild && init_roots > 0 {
+                set_status_override(Some(if init_lang.is_en() {
+                    "Upgraded to compact contentless FTS5 + segmented CJK index; rebuilding in background...".to_string()
+                } else {
+                    "索引引擎已升级为精简无冗余存储 + 精准中文分词，正在后台自动重建索引..."
+                        .to_string()
+                }));
+                trigger_background_scan();
             }
             refresh_index_counts();
             SetFocus(hwnd_search);
@@ -6262,7 +6279,10 @@ mod win_gui {
                     return (st.hwnd_main, st.hwnd_list, 0, None, !prev_empty, false);
                 }
 
-                let filter = build_current_filter(st);
+                let mut filter = build_current_filter(st);
+                filter.skip_vector_recall = true;
+                st.search_gen = st.search_gen.wrapping_add(1);
+                let cur_gen = st.search_gen;
                 st.active_query = q.clone();
                 st.active_filter = filter.clone();
                 if filter.regex_mode {
@@ -6277,10 +6297,19 @@ mod win_gui {
                 }
 
                 let t0 = Instant::now();
+                let mut should_async_vec = false;
                 let res = st.store.lock().ok().map(|mut g| {
                     let r = g.search_filtered(&q, PAGE_SIZE.min(MAX_GUI_HITS), 0, &filter);
                     if r.is_ok() {
                         let _ = g.record_query_history(&q);
+                        if matches!(filter.sort_by, SortOrder::Relevance)
+                            && !filter.name_only
+                            && !filter.regex_mode
+                            && g.semantic_config().is_some()
+                            && g.vector_stats(None).map(|(v, _)| v > 0).unwrap_or(false)
+                        {
+                            should_async_vec = true;
+                        }
                     }
                     r
                 });
@@ -6294,6 +6323,35 @@ mod win_gui {
                         st.selected_hit_idx = None;
                         let cnt = st.hits.len();
                         let now_empty = cnt == 0;
+                        if should_async_vec {
+                            let bg_q = q.clone();
+                            let bg_hits = st.hits.clone();
+                            let bg_filter = filter.clone();
+                            let bg_slot = Arc::clone(&st.semantic_pending);
+                            let hm_raw = st.hwnd_main as usize;
+                            let db_path = default_db_path();
+                            let worker = worker_exe_for_gui();
+                            thread::spawn(move || {
+                                if let Ok(mut bg_store) = Store::open(&db_path) {
+                                    if let Some(w) = worker {
+                                        bg_store.set_worker_exe(w);
+                                    }
+                                    if let Ok(Some((fused, added))) = bg_store
+                                        .fuse_with_persistent_vectors(
+                                            &bg_q,
+                                            bg_hits,
+                                            PAGE_SIZE.min(MAX_GUI_HITS),
+                                            &bg_filter,
+                                        )
+                                    {
+                                        if let Ok(mut slot) = bg_slot.lock() {
+                                            *slot = Some((cur_gen, fused, added));
+                                        }
+                                        PostMessageW(hm_raw as HWND, WM_SEMANTIC_READY, 0, 0);
+                                    }
+                                }
+                            });
+                        }
                         (
                             st.hwnd_main,
                             st.hwnd_list,
@@ -9746,9 +9804,36 @@ mod win_gui {
         refresh_index_counts();
     }
 
+    /// Releases idle caches, bitmap thumbnails, SQLite page cache, and OS working set when hiding to tray.
+    unsafe fn trim_idle_memory() {
+        clear_thumbnail();
+        STATE.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.preview_cache.clear();
+                if let Ok(g) = st.store.lock() {
+                    g.shrink_memory();
+                }
+            }
+        });
+        let k32 = LoadLibraryW(to_wide("kernel32.dll").as_ptr());
+        if !k32.is_null() {
+            if let (Some(p_cur), Some(p_trim)) = (
+                GetProcAddress(k32, c"GetCurrentProcess".as_ptr().cast()),
+                GetProcAddress(k32, c"SetProcessWorkingSetSize".as_ptr().cast()),
+            ) {
+                type FnCur = unsafe extern "system" fn() -> HANDLE;
+                type FnTrim = unsafe extern "system" fn(HANDLE, usize, usize) -> i32;
+                let get_cur: FnCur = std::mem::transmute(p_cur);
+                let set_ws: FnTrim = std::mem::transmute(p_trim);
+                let _ = set_ws(get_cur(), usize::MAX, usize::MAX);
+            }
+        }
+    }
+
     unsafe fn toggle_main_window(hwnd: HWND) {
         if IsWindowVisible(hwnd) != 0 {
             ShowWindow(hwnd, SW_HIDE);
+            trim_idle_memory();
         } else {
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
@@ -10137,6 +10222,29 @@ mod win_gui {
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
+            WM_SEMANTIC_READY => {
+                let applied = STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    let (gen_id, fused, added) = st.semantic_pending.lock().ok()?.take()?;
+                    if gen_id != st.search_gen || fused.is_empty() {
+                        return None;
+                    }
+                    let was_empty = st.hits.is_empty();
+                    st.hits = fused;
+                    st.total_hits = st.total_hits.saturating_add(added).max(st.hits.len());
+                    Some((st.hwnd_list, st.hits.len(), was_empty))
+                });
+                if let Some((hl, cnt, was_empty)) = applied {
+                    SendMessageW(hl, LVM_SETITEMCOUNT, cnt, 0);
+                    if was_empty && cnt > 0 {
+                        show_preview_for_index(0);
+                    }
+                    InvalidateRect(hl, null(), 1);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
             WM_TRAY_ICON => {
                 let evt = lparam as u32;
                 if evt == WM_LBUTTONDBLCLK {
@@ -10461,6 +10569,7 @@ mod win_gui {
             WM_CLOSE => {
                 save_window_layout(hwnd);
                 ShowWindow(hwnd, SW_HIDE);
+                trim_idle_memory();
                 0
             }
             WM_DESTROY => {

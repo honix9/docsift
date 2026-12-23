@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/honix9/wispseek/releases/download/v0.3.0/WispSeek-0.3.0-windows-x64-full-pdfium.zip",
-            "hash": "16759d31de1981e3e400401031f9498e6afe3e2545995302d058d89d113c90b7"
+            "hash": "a161272361f56335d6d182593412f1e9e50526515e7f74b1db65f55a09cf5340"
         }
     },
     "bin": [
