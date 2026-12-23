@@ -68,7 +68,7 @@ pub fn parse_loopback_endpoint(url: &str) -> Result<(String, SocketAddr, String)
     let low_host = host.to_ascii_lowercase();
     if !matches!(low_host.as_str(), "127.0.0.1" | "localhost" | "::1") {
         return Err(format!(
-            "refused non-loopback semantic endpoint '{host}': SuoWen allows strictly local 127.0.0.1/localhost/::1"
+            "refused non-loopback semantic endpoint '{host}': WispSeek allows strictly local 127.0.0.1/localhost/::1"
         ));
     }
 

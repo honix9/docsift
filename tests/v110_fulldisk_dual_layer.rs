@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use suowen::disks::{expand_safe_watch_targets, list_local_drives};
-use suowen::index::Store;
-use suowen::scanner::ScanConfig;
+use wispseek::disks::{expand_safe_watch_targets, list_local_drives};
+use wispseek::index::Store;
+use wispseek::scanner::ScanConfig;
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -14,7 +14,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "suowen-fulldisk-{label}-{}-{nanos}",
+        "wispseek-fulldisk-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");

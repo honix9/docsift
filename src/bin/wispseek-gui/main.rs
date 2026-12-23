@@ -1,4 +1,4 @@
-//! Lightweight, low-memory native desktop GUI for SuoWen (Win32 on Windows).
+//! Lightweight, low-memory native desktop GUI for WispSeek (Win32 on Windows).
 //!
 //! Aesthetic architecture: "Archival Vellum & Prussian Ink" (Light) /
 //! "Darkroom Loupe & Cobalt Blueprint" (Dark) — seamless split-pane workbench
@@ -16,13 +16,13 @@ mod theme;
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("suowen-gui native Win32 frontend is currently implemented for Windows; use `suowen serve` + HTTP API on other platforms.");
+    eprintln!("wispseek-gui native Win32 frontend is currently implemented for Windows; use `wispseek serve` + HTTP API on other platforms.");
 }
 
 #[cfg(windows)]
 fn main() {
     if let Err(msg) = win_gui::run_app() {
-        eprintln!("suowen-gui error: {msg}");
+        eprintln!("wispseek-gui error: {msg}");
     }
 }
 
@@ -41,16 +41,6 @@ mod win_gui {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use regex::RegexBuilder;
-    use suowen::api::ApiServer;
-    use suowen::disks::{list_local_drives, LocalDrive};
-    use suowen::extractor::{extract_text_file, route_extractor, ExtractorKind};
-    use suowen::index::{SavedView, ScanPhase, SearchFilter, SearchHit, SortOrder, Store};
-    use suowen::power::query_power_state;
-    use suowen::query::{compile_query, extract_inline_modifiers};
-    use suowen::subproc::{
-        current_worker_executable, run_subprocess_extract, DEFAULT_SUBPROC_TIMEOUT,
-    };
-    use suowen::watcher::{WatchConfig, WatchHandle};
     use windows_sys::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HMODULE, HWND,
         LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -122,6 +112,16 @@ mod win_gui {
         WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
         WS_VSCROLL,
     };
+    use wispseek::api::ApiServer;
+    use wispseek::disks::{list_local_drives, LocalDrive};
+    use wispseek::extractor::{extract_text_file, route_extractor, ExtractorKind};
+    use wispseek::index::{SavedView, ScanPhase, SearchFilter, SearchHit, SortOrder, Store};
+    use wispseek::power::query_power_state;
+    use wispseek::query::{compile_query, extract_inline_modifiers};
+    use wispseek::subproc::{
+        current_worker_executable, run_subprocess_extract, DEFAULT_SUBPROC_TIMEOUT,
+    };
+    use wispseek::watcher::{WatchConfig, WatchHandle};
 
     use crate::drag::{ole_initialize, ole_uninitialize, start_file_drag};
     use crate::gfx::{
@@ -613,30 +613,33 @@ mod win_gui {
 
     fn default_db_path() -> PathBuf {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let new_dir = PathBuf::from(&local).join("SuoWen");
+            let new_dir = PathBuf::from(&local).join("WispSeek");
             let new_db = new_dir.join("index.db");
             if !new_db.exists() {
-                // Seamless one-time migration from legacy DocSift index directory
-                let old_dir = PathBuf::from(&local).join("DocSift");
-                let old_db = old_dir.join("index.db");
-                if old_db.is_file() && fs::create_dir_all(&new_dir).is_ok() {
-                    let _ = fs::copy(&old_db, &new_db);
-                    for suffix in ["index.db-wal", "index.db-shm"] {
-                        let old_aux = old_dir.join(suffix);
-                        if old_aux.is_file() {
-                            let _ = fs::copy(&old_aux, new_dir.join(suffix));
+                // Seamless one-time migration from legacy SuoWen or DocSift index directory
+                for legacy_name in ["SuoWen", "DocSift"] {
+                    let old_dir = PathBuf::from(&local).join(legacy_name);
+                    let old_db = old_dir.join("index.db");
+                    if old_db.is_file() && fs::create_dir_all(&new_dir).is_ok() {
+                        let _ = fs::copy(&old_db, &new_db);
+                        for suffix in ["index.db-wal", "index.db-shm"] {
+                            let old_aux = old_dir.join(suffix);
+                            if old_aux.is_file() {
+                                let _ = fs::copy(&old_aux, new_dir.join(suffix));
+                            }
                         }
+                        break;
                     }
                 }
             }
             return new_db;
         }
-        PathBuf::from("suowen-index.db")
+        PathBuf::from("wispseek-index.db")
     }
 
     fn worker_exe_for_gui() -> Option<PathBuf> {
         let gui_exe = current_worker_executable()?;
-        let sibling = gui_exe.with_file_name("suowen.exe");
+        let sibling = gui_exe.with_file_name("wispseek.exe");
         if sibling.exists() {
             Some(sibling)
         } else {
@@ -791,10 +794,10 @@ mod win_gui {
         let mut instance_mutex: HANDLE = null_mut();
         if custom_db.is_none() {
             unsafe {
-                let mtx_name = to_wide("Local\\SuoWenGuiSingleInstance");
+                let mtx_name = to_wide("Local\\WispSeekGuiSingleInstance");
                 instance_mutex = CreateMutexW(null(), 0, mtx_name.as_ptr());
                 if !instance_mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                    let cls = to_wide("SuoWenMainWindow");
+                    let cls = to_wide("WispSeekMainWindow");
                     let existing = FindWindowW(cls.as_ptr(), null());
                     if !existing.is_null() {
                         if let Some(ref dir_path) = initial_path {
@@ -897,7 +900,7 @@ mod win_gui {
 
             let hinstance = GetModuleHandleW(null());
             let app_icon = load_app_icon(hinstance);
-            let class_name = to_wide("SuoWenMainWindow");
+            let class_name = to_wide("WispSeekMainWindow");
             let wc = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(wnd_proc),
@@ -912,7 +915,7 @@ mod win_gui {
             };
             RegisterClassW(&wc);
 
-            let set_class_name = to_wide("SuoWenSettingsWindow");
+            let set_class_name = to_wide("WispSeekSettingsWindow");
             let wc_set = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(settings_wnd_proc),
@@ -928,9 +931,9 @@ mod win_gui {
             RegisterClassW(&wc_set);
 
             let title = to_wide(if init_lang.is_en() {
-                "SuoWen"
+                "WispSeek"
             } else {
-                "SuoWen 索文"
+                "WispSeek 轻觅"
             });
             let hwnd = CreateWindowExW(
                 0,
@@ -4603,7 +4606,7 @@ mod win_gui {
             return;
         };
 
-        set_window_text(hwnd, if en { "SuoWen" } else { "SuoWen 索文" });
+        set_window_text(hwnd, if en { "WispSeek" } else { "WispSeek 轻觅" });
         set_window_text(
             h_rescan,
             match (en, scanning) {
@@ -5016,7 +5019,7 @@ mod win_gui {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_ICON;
         nid.hIcon = load_app_icon(GetModuleHandleW(null()));
-        let tip = to_wide("SuoWen (Alt+Q)");
+        let tip = to_wide("WispSeek (Alt+Q)");
         for (dst, &src) in nid.szTip.iter_mut().zip(tip.iter()) {
             *dst = src;
         }
@@ -5125,7 +5128,7 @@ mod win_gui {
             return true;
         }
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(env_p) = std::env::var("SUOWEN_PDFIUM_PATH") {
+        if let Ok(env_p) = std::env::var("WISPSEEK_PDFIUM_PATH") {
             if !env_p.trim().is_empty() {
                 candidates.push(PathBuf::from(env_p));
             }
@@ -7140,7 +7143,7 @@ mod win_gui {
                         .unwrap_or_else(|| PathBuf::from("."))
                 })
                 .unwrap_or_else(|| PathBuf::from("."));
-            let out_path = db_dir.join("suowen-results.csv");
+            let out_path = db_dir.join("wispseek-results.csv");
             let mut csv = String::from("\u{FEFF}path,size_bytes,modified,score,snippet\r\n");
             for h in &st.hits {
                 let esc =
@@ -7719,7 +7722,7 @@ mod win_gui {
         });
 
         let hinstance = GetModuleHandleW(null());
-        let cls = to_wide("SuoWenSettingsWindow");
+        let cls = to_wide("WispSeekSettingsWindow");
         let title = to_wide(if en {
             "Index Folders & Settings"
         } else {
@@ -8014,9 +8017,9 @@ mod win_gui {
         );
         mk_sub(
             if en {
-                "Excluded folder names (comma-separated, also supports .suowenignore)"
+                "Excluded folder names (comma-separated, also supports .wispseekignore)"
             } else {
-                "排除目录名（逗号分隔，同时支持目录内 .suowenignore）"
+                "排除目录名（逗号分隔，同时支持目录内 .wispseekignore）"
             },
             20,
             y_s3 + 24,
@@ -8598,31 +8601,31 @@ mod win_gui {
                                 .map(|d| get_window_text(d.edit_sem_endpoint))
                                 .unwrap_or_default()
                         });
-                        let (title, body, icon) = match suowen::rerank::parse_loopback_endpoint(&ep)
-                        {
-                            Ok((_, addr, _)) => {
-                                match std::net::TcpStream::connect_timeout(
-                                    &addr,
-                                    std::time::Duration::from_secs(2),
-                                ) {
-                                    Ok(_) => (
-                                        "连接成功",
-                                        format!("已连接到本机回环语义服务：{addr}"),
-                                        MB_OK | MB_ICONINFORMATION,
-                                    ),
-                                    Err(e) => (
-                                        "连接失败",
-                                        format!("地址有效但本机服务未启动（{addr}）：\n{e}"),
-                                        MB_OK | MB_ICONWARNING,
-                                    ),
+                        let (title, body, icon) =
+                            match wispseek::rerank::parse_loopback_endpoint(&ep) {
+                                Ok((_, addr, _)) => {
+                                    match std::net::TcpStream::connect_timeout(
+                                        &addr,
+                                        std::time::Duration::from_secs(2),
+                                    ) {
+                                        Ok(_) => (
+                                            "连接成功",
+                                            format!("已连接到本机回环语义服务：{addr}"),
+                                            MB_OK | MB_ICONINFORMATION,
+                                        ),
+                                        Err(e) => (
+                                            "连接失败",
+                                            format!("地址有效但本机服务未启动（{addr}）：\n{e}"),
+                                            MB_OK | MB_ICONWARNING,
+                                        ),
+                                    }
                                 }
-                            }
-                            Err(msg) => (
-                                "地址校验未通过",
-                                format!("{msg}\n\n示例：http://127.0.0.1:11434"),
-                                MB_OK | MB_ICONWARNING,
-                            ),
-                        };
+                                Err(msg) => (
+                                    "地址校验未通过",
+                                    format!("{msg}\n\n示例：http://127.0.0.1:11434"),
+                                    MB_OK | MB_ICONWARNING,
+                                ),
+                            };
                         MessageBoxW(hwnd, to_wide(&body).as_ptr(), to_wide(title).as_ptr(), icon);
                     }
                     ID_SET_BTN_SAVE => {
@@ -8630,7 +8633,7 @@ mod win_gui {
                         MessageBoxW(
                             hwnd,
                             to_wide("设置已保存并在后台生效。").as_ptr(),
-                            to_wide("SuoWen 设置").as_ptr(),
+                            to_wide("WispSeek 设置").as_ptr(),
                             MB_OK | MB_ICONINFORMATION,
                         );
                     }
@@ -8791,7 +8794,7 @@ mod win_gui {
 
         thread::spawn(move || {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-            let prog_cb = |p: suowen::index::ScanProgress| {
+            let prog_cb = |p: wispseek::index::ScanProgress| {
                 let msg = match p.phase {
                     ScanPhase::Discovering => format!(
                         "正在扫描磁盘目录... 已发现 {} 个文件 ({:.0} 文件/秒)",
@@ -8912,7 +8915,7 @@ mod win_gui {
             MF_STRING,
             ID_TRAY_SHOW,
             to_wide(if en {
-                "Show SuoWen (Alt+Q)"
+                "Show WispSeek (Alt+Q)"
             } else {
                 "显示搜索窗口 (Alt+Q)"
             })
@@ -8957,7 +8960,12 @@ mod win_gui {
             menu,
             MF_STRING,
             ID_TRAY_EXIT,
-            to_wide(if en { "Quit SuoWen" } else { "退出 SuoWen" }).as_ptr(),
+            to_wide(if en {
+                "Quit WispSeek"
+            } else {
+                "退出 WispSeek"
+            })
+            .as_ptr(),
         );
 
         let mut pt: POINT = zeroed();

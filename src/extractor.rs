@@ -294,7 +294,7 @@ mod tests {
             .expect("clock")
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "suowen-extract-{label}-{}-{nanos}.txt",
+            "wispseek-extract-{label}-{}-{nanos}.txt",
             std::process::id()
         ))
     }

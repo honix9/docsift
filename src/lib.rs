@@ -1,4 +1,4 @@
-//! Core library for SuoWen, a lightweight local full-text search engine.
+//! Core library for WispSeek, a lightweight local full-text search engine.
 
 pub mod api;
 pub mod cli;

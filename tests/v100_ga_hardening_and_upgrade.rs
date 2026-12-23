@@ -1,4 +1,4 @@
-//! SuoWen v1.0.0 GA milestone verification:
+//! WispSeek v1.0.0 GA milestone verification:
 //! 1) Adversarial & malformed document fuzzing across extractors (zero panics, zero index corruption).
 //! 2) Adversarial query & ReDoS regex fuzzing (linear time, zero panics, clean QueryError).
 //! 3) Legacy SQLite schema migration (pre-v0.5 DB -> v1.0.0 zero-data-loss upgrade + integrity check).
@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
-use suowen::cli::run as run_cli;
-use suowen::index::{SearchFilter, Store};
-use suowen::query::{compile_query, extract_inline_modifiers};
+use wispseek::cli::run as run_cli;
+use wispseek::index::{SearchFilter, Store};
+use wispseek::query::{compile_query, extract_inline_modifiers};
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -25,7 +25,7 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 
 #[test]
 fn adversarial_malformed_documents_never_panic_or_corrupt_index() {
-    let root = unique_temp_dir("suowen-v100-fuzz-docs");
+    let root = unique_temp_dir("wispseek-v100-fuzz-docs");
     let corpus = root.join("corpus");
     fs::create_dir_all(&corpus).unwrap();
 
@@ -66,7 +66,7 @@ fn adversarial_malformed_documents_never_panic_or_corrupt_index() {
     // Add 2 healthy files to ensure malformed neighbors never poison normal indexing.
     fs::write(
         corpus.join("healthy_ga.txt"),
-        "SuoWen v1.0.0 GA milestone reliability verification healthy_marker_2026",
+        "WispSeek v1.0.0 GA milestone reliability verification healthy_marker_2026",
     )
     .unwrap();
     fs::write(
@@ -77,7 +77,7 @@ fn adversarial_malformed_documents_never_panic_or_corrupt_index() {
 
     let db = root.join("index.db");
     let mut store = Store::open(&db).unwrap();
-    store.set_worker_exe(PathBuf::from(env!("CARGO_BIN_EXE_suowen")));
+    store.set_worker_exe(PathBuf::from(env!("CARGO_BIN_EXE_wispseek")));
     store.add_root(&corpus).unwrap();
 
     let stats = store.scan().unwrap();
@@ -104,12 +104,12 @@ fn adversarial_malformed_documents_never_panic_or_corrupt_index() {
 
 #[test]
 fn adversarial_query_and_regex_fuzz_is_linear_and_panic_free() {
-    let root = unique_temp_dir("suowen-v100-fuzz-query");
+    let root = unique_temp_dir("wispseek-v100-fuzz-query");
     let corpus = root.join("docs");
     fs::create_dir_all(&corpus).unwrap();
     fs::write(
         corpus.join("sample.txt"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab SuoWen GA regex test 2026",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab WispSeek GA regex test 2026",
     )
     .unwrap();
 
@@ -179,7 +179,7 @@ fn adversarial_query_and_regex_fuzz_is_linear_and_panic_free() {
     );
 
     // Ensure SQL injection & fuzz queries left the database completely intact.
-    let ok_res = store.search("SuoWen & 2026", 10, 0).unwrap();
+    let ok_res = store.search("WispSeek & 2026", 10, 0).unwrap();
     assert_eq!(ok_res.total, 1);
     assert_eq!(store.quick_integrity_check().unwrap(), "ok");
 
@@ -188,7 +188,7 @@ fn adversarial_query_and_regex_fuzz_is_linear_and_panic_free() {
 
 #[test]
 fn legacy_pre_v05_schema_upgrades_cleanly_to_v100_without_data_loss() {
-    let root = unique_temp_dir("suowen-v100-upgrade");
+    let root = unique_temp_dir("wispseek-v100-upgrade");
     let docs_dir = root.join("docs");
     fs::create_dir_all(&docs_dir).unwrap();
     let doc_path = docs_dir.join("legacy_contract.txt");
@@ -235,7 +235,7 @@ fn legacy_pre_v05_schema_upgrades_cleanly_to_v100_without_data_loss() {
         .unwrap();
     }
 
-    // Open with SuoWen v1.0.0 -> automatic schema migration should succeed without losing data.
+    // Open with WispSeek v1.0.0 -> automatic schema migration should succeed without losing data.
     let mut store = Store::open(&db).unwrap();
     assert_eq!(store.quick_integrity_check().unwrap(), "ok");
 
@@ -268,7 +268,7 @@ fn legacy_pre_v05_schema_upgrades_cleanly_to_v100_without_data_loss() {
 
 #[test]
 fn cli_version_and_doctor_report_v100_health_and_missing_roots() {
-    let root = unique_temp_dir("suowen-v100-doctor");
+    let root = unique_temp_dir("wispseek-v100-doctor");
     let active_dir = root.join("active");
     let vanished_dir = root.join("vanished");
     fs::create_dir_all(&active_dir).unwrap();
@@ -293,7 +293,7 @@ fn cli_version_and_doctor_report_v100_health_and_missing_roots() {
     let ver_str = String::from_utf8(out).unwrap();
     assert_eq!(
         ver_str.trim(),
-        format!("SuoWen {}", env!("CARGO_PKG_VERSION")),
+        format!("WispSeek {}", env!("CARGO_PKG_VERSION")),
         "Unexpected version: {ver_str}"
     );
 

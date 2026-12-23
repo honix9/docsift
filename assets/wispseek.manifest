@@ -3,10 +3,10 @@
   <assemblyIdentity
     version="1.0.0.0"
     processorArchitecture="*"
-    name="SuoWen.Desktop"
+    name="WispSeek.Desktop"
     type="win32"
   />
-  <description>SuoWen - Lightweight Local Full-Text Search</description>
+  <description>WispSeek - Lightweight Local Full-Text Search</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

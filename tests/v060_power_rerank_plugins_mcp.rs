@@ -1,8 +1,8 @@
-//! End-to-end integration tests for SuoWen v0.6.0:
+//! End-to-end integration tests for WispSeek v0.6.0:
 //! - Strictly loopback-only Hybrid BM25 + RRF semantic reranking (Ollama / llama.cpp compatible)
 //! - Graceful offline fallback when local embedding server is unreachable
 //! - Power/battery status reporting & background scan path
-//! - MCP `suowen_issue_files` diagnostic tool & CLI `config set-semantic`
+//! - MCP `wispseek_issue_files` diagnostic tool & CLI `config set-semantic`
 
 use std::fs;
 use std::io::{Read, Write};
@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
-use suowen::index::{SearchFilter, Store};
-use suowen::mcp::handle_jsonrpc_message;
+use wispseek::index::{SearchFilter, Store};
+use wispseek::mcp::handle_jsonrpc_message;
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -22,7 +22,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "suowen-v060-{label}-{}-{nanos}",
+        "wispseek-v060-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -130,14 +130,14 @@ fn v060_semantic_rrf_rerank_privacy_guard_power_status_and_mcp_issues() {
         .expect("fallback to bm25");
     assert_eq!(fallback.total, 2);
 
-    // MCP `suowen_issue_files` returns skipped sample.bin
+    // MCP `wispseek_issue_files` returns skipped sample.bin
     let mcp_resp = handle_jsonrpc_message(
         &store,
         &json!({
             "jsonrpc": "2.0",
             "id": 9,
             "method": "tools/call",
-            "params": { "name": "suowen_issue_files", "arguments": { "limit": 20 } }
+            "params": { "name": "wispseek_issue_files", "arguments": { "limit": 20 } }
         }),
     )
     .expect("mcp response");
@@ -149,7 +149,7 @@ fn v060_semantic_rrf_rerank_privacy_guard_power_status_and_mcp_issues() {
     drop(store);
 
     // CLI `config set-semantic` works cleanly
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_suowen"));
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_wispseek"));
     let cli_out = Command::new(&exe)
         .args([
             "config",

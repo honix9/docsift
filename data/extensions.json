@@ -1,5 +1,5 @@
 {
-  "source": "SuoWen common extension sampling corpus",
+  "source": "WispSeek common extension sampling corpus",
   "count": 404,
   "enabled": [
     ".djvu",

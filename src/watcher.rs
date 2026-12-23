@@ -88,7 +88,7 @@ impl WatchHandle {
         let paused_bg = Arc::clone(&paused);
 
         let worker = thread::Builder::new()
-            .name("suowen-watch-flusher".to_string())
+            .name("wispseek-watch-flusher".to_string())
             .spawn(move || {
                 watch_loop(store, rx, stop_bg, paused_bg, config);
             })
@@ -149,7 +149,7 @@ impl Drop for WatchHandle {
 
 fn worker_exe_for_watcher() -> Option<PathBuf> {
     let exe = crate::subproc::current_worker_executable()?;
-    let sibling = exe.with_file_name("suowen.exe");
+    let sibling = exe.with_file_name("wispseek.exe");
     if sibling.exists() {
         Some(sibling)
     } else {
@@ -314,7 +314,7 @@ mod tests {
             .expect("clock")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "suowen-watch-{label}-{}-{nanos}",
+            "wispseek-watch-{label}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create temp dir");

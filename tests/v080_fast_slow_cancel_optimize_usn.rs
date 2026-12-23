@@ -1,7 +1,7 @@
-//! End-to-end integration tests for SuoWen v0.8.0:
+//! End-to-end integration tests for WispSeek v0.8.0:
 //! - Two-lane fast/slow indexing ordering (`FastLane` text/docs finish before `SlowLane` >=4 MiB / OCR)
 //! - Responsive mid-scan cancellation preserving committed batches & DB integrity
-//! - FTS5 segment merge + WAL truncate + SQLite VACUUM (`Store::optimize` & `suowen optimize`)
+//! - FTS5 segment merge + WAL truncate + SQLite VACUUM (`Store::optimize` & `wispseek optimize`)
 
 use std::fs;
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use suowen::index::{ScanPhase, Store};
+use wispseek::index::{ScanPhase, Store};
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -18,7 +18,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "suowen-v080-{label}-{}-{nanos}",
+        "wispseek-v080-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -52,7 +52,7 @@ fn v080_fast_slow_lanes_mid_scan_cancel_and_optimize_reclaim() {
     // A. Cancel immediately after the first committed FastLane batch (512 files)
     let cancel = AtomicBool::new(false);
     let phases_seen: Mutex<Vec<ScanPhase>> = Mutex::new(Vec::new());
-    let cancel_cb = |p: suowen::index::ScanProgress| {
+    let cancel_cb = |p: wispseek::index::ScanProgress| {
         phases_seen.lock().unwrap().push(p.phase);
         if p.done >= 512 {
             cancel.store(true, Ordering::Relaxed);
@@ -75,7 +75,7 @@ fn v080_fast_slow_lanes_mid_scan_cancel_and_optimize_reclaim() {
 
     // B. Resume cleanly without cancel: remaining fast files finish BEFORE slow lane!
     let resume_phases: Mutex<Vec<ScanPhase>> = Mutex::new(Vec::new());
-    let resume_cb = |p: suowen::index::ScanProgress| {
+    let resume_cb = |p: wispseek::index::ScanProgress| {
         resume_phases.lock().unwrap().push(p.phase);
     };
     let s2 = store
@@ -112,8 +112,8 @@ fn v080_fast_slow_lanes_mid_scan_cancel_and_optimize_reclaim() {
     assert!(store.integrity_check().expect("integrity after optimize"));
     drop(store);
 
-    // D. CLI `suowen optimize --db ...` returns valid JSON report
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_suowen"));
+    // D. CLI `wispseek optimize --db ...` returns valid JSON report
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_wispseek"));
     let out = Command::new(&exe)
         .args(["optimize", "--db", db_path.to_str().unwrap()])
         .output()

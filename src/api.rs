@@ -67,7 +67,7 @@ impl ApiServer {
         let token_bg = token.clone();
 
         let worker = thread::Builder::new()
-            .name("suowen-http-api".to_string())
+            .name("wispseek-http-api".to_string())
             .spawn(move || {
                 accept_loop(listener, store, token_bg, stop_bg);
             })
@@ -465,7 +465,7 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
             if !is_authorized(req, token) {
                 return (
                     403,
-                    error_body("bad_token", "missing or invalid X-SuoWen-Token"),
+                    error_body("bad_token", "missing or invalid X-WispSeek-Token"),
                 );
             }
             let mut guard = match store.lock() {
@@ -481,7 +481,7 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
             if !is_authorized(req, token) {
                 return (
                     403,
-                    error_body("bad_token", "missing or invalid X-SuoWen-Token"),
+                    error_body("bad_token", "missing or invalid X-WispSeek-Token"),
                 );
             }
             let raw = String::from_utf8_lossy(&req.body);
@@ -498,7 +498,7 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
             if !is_authorized(req, token) {
                 return (
                     403,
-                    error_body("bad_token", "missing or invalid X-SuoWen-Token"),
+                    error_body("bad_token", "missing or invalid X-WispSeek-Token"),
                 );
             }
             #[derive(Deserialize)]
@@ -522,7 +522,7 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
             if !is_authorized(req, token) {
                 return (
                     403,
-                    error_body("bad_token", "missing or invalid X-SuoWen-Token"),
+                    error_body("bad_token", "missing or invalid X-WispSeek-Token"),
                 );
             }
             let mut guard = match store.lock() {
@@ -538,7 +538,7 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
         ("GET", "/mcp") => (
             200,
             json!({
-                "name": "suowen",
+                "name": "wispseek",
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol": "jsonrpc-2.0",
                 "transport": "loopback-http",
@@ -549,7 +549,7 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
             if !is_authorized(req, token) {
                 return (
                     403,
-                    error_body("bad_token", "missing or invalid X-SuoWen-Token"),
+                    error_body("bad_token", "missing or invalid X-WispSeek-Token"),
                 );
             }
             #[derive(Deserialize)]
@@ -582,7 +582,7 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
             if !is_authorized(req, token) {
                 return (
                     403,
-                    error_body("bad_token", "missing or invalid X-SuoWen-Token"),
+                    error_body("bad_token", "missing or invalid X-WispSeek-Token"),
                 );
             }
             #[derive(Deserialize, Default)]
@@ -643,7 +643,7 @@ fn handle_mcp_jsonrpc(body: &[u8], store: &Arc<Mutex<Store>>) -> (u16, Value) {
                 "id": id,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "serverInfo": { "name": "suowen", "version": env!("CARGO_PKG_VERSION") },
+                    "serverInfo": { "name": "wispseek", "version": env!("CARGO_PKG_VERSION") },
                     "capabilities": { "tools": {} }
                 }
             }),
@@ -670,7 +670,7 @@ fn handle_mcp_jsonrpc(body: &[u8], store: &Arc<Mutex<Store>>) -> (u16, Value) {
                         },
                         {
                             "name": "status",
-                            "description": "Inspect local SuoWen index statistics and configured roots.",
+                            "description": "Inspect local WispSeek index statistics and configured roots.",
                             "inputSchema": { "type": "object", "properties": {} }
                         },
                         {
@@ -774,7 +774,7 @@ fn handle_mcp_jsonrpc(body: &[u8], store: &Arc<Mutex<Store>>) -> (u16, Value) {
 
 fn is_authorized(req: &HttpRequest, expected_token: &str) -> bool {
     req.headers
-        .get("x-suowen-token")
+        .get("x-wispseek-token")
         .map(|actual| constant_time_eq(actual.as_bytes(), expected_token.as_bytes()))
         .unwrap_or(false)
 }
@@ -881,8 +881,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("suowen-api-{label}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "wispseek-api-{label}-{}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
@@ -937,7 +939,7 @@ mod tests {
         // 2. POST /api/index with valid token -> 200
         let idx_body = format!(r#"{{"roots":[{}]}}"#, serde_json::to_string(&root).unwrap());
         let req_index = format!(
-            "POST /api/index HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SuoWen-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/index HTTP/1.1\r\nHost: 127.0.0.1\r\nX-WispSeek-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
             srv.token(),
             idx_body.len(),
             idx_body

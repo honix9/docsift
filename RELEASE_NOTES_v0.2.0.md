@@ -1,10 +1,10 @@
-# SuoWen (索文) v0.2.0 — Rebrand, Aesthetic Overhaul, Master-Detail Reader & Smart Full-Disk Dual-Layer Index
+# WispSeek (轻觅) v0.2.0 — Rebrand, Aesthetic Overhaul, Master-Detail Reader & Smart Full-Disk Dual-Layer Index
 
-> **Rebrand Notice**: Formerly *DocSift*, now renamed to **SuoWen (索文)** to eliminate naming collisions on GitHub. Existing users upgrading automatically migrate their `%LOCALAPPDATA%\DocSift\index.db` index and `.docsiftignore` rules with zero data loss.
+> **Rebrand Notice**: Formerly *DocSift* / *SuoWen*, now renamed to **WispSeek (轻觅)** to eliminate naming collisions on GitHub. Existing users upgrading automatically migrate their `%LOCALAPPDATA%\SuoWen\index.db` or `%LOCALAPPDATA%\DocSift\index.db` index and legacy ignore rules (`.suowenignore` / `.docsiftignore`) with zero data loss.
 
 **License**: MIT OR Apache-2.0 (zero GPL/LGPL static dependencies, zero Electron/WebView2)
 
-**SuoWen** is a pure-Rust + SQLite FTS5 + native Win32/GDI+ local full-text document search engine with ~4 MB idle RAM, Chinese Pinyin / WPS / OFD / PDFium support, offline MCP server (`suowen mcp`), and built-in **Secret Firewall**.
+**WispSeek** is a pure-Rust + SQLite FTS5 + native Win32/GDI+ local full-text document search engine with ~4 MB idle RAM, Chinese Pinyin / WPS / OFD / PDFium support, offline MCP server (`wispseek mcp`), and built-in **Secret Firewall**.
 
 ---
 
@@ -33,10 +33,10 @@
 
 | Artifact | Size | SHA256 | Notes |
 |---|---:|---|---|
-| **`SuoWen-Setup-0.2.0-x64-Full.exe`** | 7.13 MB | `f15d3099dd14732d8cce421e1c01205b75174f5992f87d3bfe5e3e3446ecf97f` | Recommended Windows installer (bundles dynamic Apache-2.0 `pdfium.dll`) |
-| **`SuoWen-Setup-0.2.0-x64-Lite.exe`** | 4.38 MB | `8836abb1168f36934208bb940959345964ccd07da96bd0c979cfe6907983ad5d` | Zero external DLLs (`lopdf` + WinRT scanned PDF OCR) |
-| **`SuoWen-0.2.0-windows-x64-full-pdfium.zip`** | 8.77 MB | `9d7fd49c7eff174b70844b3c43e88201cdf538b9fe073ae6566eff8d63fbbe24` | Portable Full PDFium edition |
-| **`SuoWen-0.2.0-windows-x64-portable.zip`** | 4.97 MB | `150e027032a0d42a76b0ee94b5926fa340a701a123da3537b90caa77577d404f` | Portable Lite edition |
+| **`WispSeek-Setup-0.2.0-x64-Full.exe`** | 7.13 MB | `062e1abf0db810c388d0a5e5e9c823f4fcdde3a7ea0616db6ead918a72655a3c` | Recommended Windows installer (bundles dynamic Apache-2.0 `pdfium.dll`) |
+| **`WispSeek-Setup-0.2.0-x64-Lite.exe`** | 4.38 MB | `a8c0fa6365f63cccfc2cf81ec57c25fa82fafa1d210cb16017b626ee09b8bcfa` | Zero external DLLs (`lopdf` + WinRT scanned PDF OCR) |
+| **`WispSeek-0.2.0-windows-x64-full-pdfium.zip`** | 8.77 MB | `546ace95933c5610778fd7917f2c145b6d27fe6d62ae1dce78c1cef98e9798ab` | Portable Full PDFium edition |
+| **`WispSeek-0.2.0-windows-x64-portable.zip`** | 4.97 MB | `70707f3d010fc15551446eff8813c9c62be3ea490c5eadf31deb490317a66e9e` | Portable Lite edition |
 
 ---
 
@@ -46,6 +46,6 @@ Because this open-source release is unsigned (no commercial Authenticode certifi
 
 1. Verify the downloaded file against `SHA256SUMS.txt`:
    ```powershell
-   Get-FileHash .\SuoWen-Setup-0.2.0-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\WispSeek-Setup-0.2.0-x64-Full.exe -Algorithm SHA256
    ```
 2. Click **More info → Run anyway** after verifying the hash, or build from source via `cargo build --release`.

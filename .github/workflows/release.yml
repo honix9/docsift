@@ -13,13 +13,13 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: suowen-windows-x64-lite.zip
+            artifact: wispseek-windows-x64-lite.zip
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: suowen-linux-x64.tar.gz
+            artifact: wispseek-linux-x64.tar.gz
           - os: macos-14
             target: aarch64-apple-darwin
-            artifact: suowen-macos-arm64.tar.gz
+            artifact: wispseek-macos-arm64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -36,7 +36,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force stage-lite, stage-full, pdfium-dl | Out-Null
-          Copy-Item target/release/suowen.exe, target/release/suowen-gui.exe, README.md, README_ZH.md, FAQ.md, THIRD_PARTY.md, LICENSE-MIT, LICENSE-APACHE stage-lite/
+          Copy-Item target/release/wispseek.exe, target/release/wispseek-gui.exe, README.md, README_ZH.md, FAQ.md, THIRD_PARTY.md, LICENSE-MIT, LICENSE-APACHE stage-lite/
           Compress-Archive -Path stage-lite/* -DestinationPath ${{ matrix.artifact }} -Force
           (Get-FileHash ${{ matrix.artifact }} -Algorithm SHA256).Hash.ToLower() + "  ${{ matrix.artifact }}" | Out-File -Encoding ascii ${{ matrix.artifact }}.sha256
 
@@ -45,14 +45,14 @@ jobs:
           Copy-Item stage-lite/* stage-full/
           Copy-Item pdfium-dl/bin/pdfium.dll stage-full/pdfium.dll
           Copy-Item pdfium-dl/LICENSE stage-full/PDFIUM-LICENSE.txt
-          Compress-Archive -Path stage-full/* -DestinationPath suowen-windows-x64-full-pdfium.zip -Force
-          (Get-FileHash suowen-windows-x64-full-pdfium.zip -Algorithm SHA256).Hash.ToLower() + "  suowen-windows-x64-full-pdfium.zip" | Out-File -Encoding ascii suowen-windows-x64-full-pdfium.zip.sha256
+          Compress-Archive -Path stage-full/* -DestinationPath wispseek-windows-x64-full-pdfium.zip -Force
+          (Get-FileHash wispseek-windows-x64-full-pdfium.zip -Algorithm SHA256).Hash.ToLower() + "  wispseek-windows-x64-full-pdfium.zip" | Out-File -Encoding ascii wispseek-windows-x64-full-pdfium.zip.sha256
 
       - name: Package Unix artifact
         if: runner.os != 'Windows'
         run: |
           mkdir -p stage
-          cp target/release/suowen README.md README_ZH.md FAQ.md THIRD_PARTY.md LICENSE-MIT LICENSE-APACHE stage/
+          cp target/release/wispseek README.md README_ZH.md FAQ.md THIRD_PARTY.md LICENSE-MIT LICENSE-APACHE stage/
           tar -czf ${{ matrix.artifact }} -C stage .
           shasum -a 256 ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256
 
@@ -63,6 +63,6 @@ jobs:
           path: |
             ${{ matrix.artifact }}
             ${{ matrix.artifact }}.sha256
-            suowen-windows-x64-full-pdfium.zip
-            suowen-windows-x64-full-pdfium.zip.sha256
+            wispseek-windows-x64-full-pdfium.zip
+            wispseek-windows-x64-full-pdfium.zip.sha256
           if-no-files-found: ignore

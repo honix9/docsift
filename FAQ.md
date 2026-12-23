@@ -1,13 +1,13 @@
-# SuoWen FAQ —— 常见问题排查
+# WispSeek FAQ —— 常见问题排查
 
 ## 1. 为什么某个文件搜不到？
 
-SuoWen 遵循“任何跳过或失败都必须可查原因”的原则。可按以下顺序排查：
+WispSeek 遵循“任何跳过或失败都必须可查原因”的原则。可按以下顺序排查：
 
 1. **目录被护盘默认规则排除**
    为避免高频写盘与隐私泄露，默认排除 `Windows`、`AppData`、`Program Files`、`node_modules`、`.git`、`target`、`dist`、`build`、`.ssh`、`.gnupg`、`.aws` 等目录。请将文档放在常规资料目录，或在 CLI 中显式指定目标根目录。
 2. **文件未处于已添加的根目录内**
-   运行 `suowen status --db <索引路径>` 查看已配置的 `roots` 列表。
+   运行 `wispseek status --db <索引路径>` 查看已配置的 `roots` 列表。
 3. **文件被标记为 `skipped` 或 `error`**
    可在 SQLite 索引库中直接查询该路径的 `status`、`error_kind` 与 `error_msg`：
    - `error_kind = unsupported`：扩展名不在支持列表、文件头含 NUL 字节（二进制文件）、图片体积低于 8 KB 图标过滤阈值，或 `.zip` 触发防炸弹保护（压缩比 >100）。
@@ -24,14 +24,14 @@ SuoWen 遵循“任何跳过或失败都必须可查原因”的原则。可按�
 
 ## 3. 索引会伤 SSD 吗？
 
-SuoWen 针对硬盘寿命做了 5 项专门设计：
+WispSeek 针对硬盘寿命做了 5 项专门设计：
 - 不默认全盘扫描，仅监控用户选定的资料目录；
 - 不在 SQLite 中冗余复制整份文档原文（相比冗余存原文减少约 60%–80% 写入与占用）；
 - 实时监听使用防抖攒批落盘，避免每次保存都写数据库；
 - 桌面端后台同步使用 Windows 低 I/O 优先级（`THREAD_MODE_BACKGROUND_BEGIN`）；
-- 临时目录可用 `suowen direct` 进行 0 写盘流式直搜。
+- 临时目录可用 `wispseek direct` 进行 0 写盘流式直搜。
 
 ## 4. 如何彻底清空索引或卸载？
 
-- **清空索引**：退出 SuoWen，删除 `%LOCALAPPDATA%\SuoWen\index.db`（及同名 `-wal`/`-shm`/`.token` 文件）即可。
-- **彻底卸载**：运行卸载程序（开始菜单 → Uninstall SuoWen），将自动清理程序目录、快捷方式、自启动注册表项以及 `%LOCALAPPDATA%\SuoWen` 数据目录，不留残留。
+- **清空索引**：退出 WispSeek，删除 `%LOCALAPPDATA%\WispSeek\index.db`（及同名 `-wal`/`-shm`/`.token` 文件）即可。
+- **彻底卸载**：运行卸载程序（开始菜单 → Uninstall WispSeek），将自动清理程序目录、快捷方式、自启动注册表项以及 `%LOCALAPPDATA%\WispSeek` 数据目录，不留残留。

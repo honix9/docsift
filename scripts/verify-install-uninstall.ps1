@@ -6,26 +6,26 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($SetupExe)) {
-    $SetupExe = Join-Path $repoRoot "dist\SuoWen-Setup-0.1.0-x64-Full.exe"
+    $SetupExe = Join-Path $repoRoot "dist\WispSeek-Setup-0.1.0-x64-Full.exe"
 }
 if (-not (Test-Path $SetupExe)) {
     throw "Installer not found: $SetupExe"
 }
 $isFull = $SetupExe -match "Full"
 
-$installDir = Join-Path $env:TEMP ("SuoWen-CleanInstall-" + [guid]::NewGuid().ToString("N"))
-$dataDir = Join-Path $env:LOCALAPPDATA "SuoWen"
-$sampleDir = Join-Path $env:TEMP ("SuoWen-FirstIndex-" + [guid]::NewGuid().ToString("N"))
+$installDir = Join-Path $env:TEMP ("WispSeek-CleanInstall-" + [guid]::NewGuid().ToString("N"))
+$dataDir = Join-Path $env:LOCALAPPDATA "WispSeek"
+$sampleDir = Join-Path $env:TEMP ("WispSeek-FirstIndex-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $sampleDir | Out-Null
-Set-Content -Path (Join-Path $sampleDir "welcome.txt") -Value "SuoWen 安装验证 文档全文检索 2026" -Encoding UTF8
+Set-Content -Path (Join-Path $sampleDir "welcome.txt") -Value "WispSeek 安装验证 文档全文检索 2026" -Encoding UTF8
 
 try {
     Write-Output "1) Silent install ($SetupExe) -> $installDir"
     $p = Start-Process -FilePath $SetupExe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$installDir`"" -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "Installer failed with code $($p.ExitCode)" }
 
-    $cliExe = Join-Path $installDir "suowen.exe"
-    $guiExe = Join-Path $installDir "suowen-gui.exe"
+    $cliExe = Join-Path $installDir "wispseek.exe"
+    $guiExe = Join-Path $installDir "wispseek-gui.exe"
     $uninsExe = Join-Path $installDir "unins000.exe"
     if (-not (Test-Path $cliExe) -or -not (Test-Path $guiExe) -or -not (Test-Path $uninsExe)) {
         throw "Expected installed binaries missing in $installDir"
@@ -55,9 +55,9 @@ try {
     Write-Output "5) Assert zero residue (install dir, data dir, registry Run & Shell keys)"
     $leftInstall = Test-Path $installDir
     $leftData = Test-Path $dataDir
-    $regKey = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "SuoWen" -ErrorAction SilentlyContinue
-    $shellDir = Test-Path "HKCU:\Software\Classes\Directory\shell\SuoWenSearch"
-    $shellBg = Test-Path "HKCU:\Software\Classes\Directory\Background\shell\SuoWenSearch"
+    $regKey = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WispSeek" -ErrorAction SilentlyContinue
+    $shellDir = Test-Path "HKCU:\Software\Classes\Directory\shell\WispSeekSearch"
+    $shellBg = Test-Path "HKCU:\Software\Classes\Directory\Background\shell\WispSeekSearch"
     if ($leftInstall) { throw "Residue found in install dir: $installDir" }
     if ($leftData) { throw "Residue found in data dir: $dataDir" }
     if ($null -ne $regKey) { throw "Residue found in HKCU Run registry key" }

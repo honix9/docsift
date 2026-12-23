@@ -1,22 +1,22 @@
-# Contributing to SuoWen
+# Contributing to WispSeek
 
-Thank you for your interest in contributing to **SuoWen**!
+Thank you for your interest in contributing to **WispSeek**!
 
 ## Core Engineering Guardrails
 
-SuoWen is intentionally engineered to stay **tiny, fast, disk-friendly, and 100% local**. Please keep these non-negotiable constraints in mind for all pull requests:
+WispSeek is intentionally engineered to stay **tiny, fast, disk-friendly, and 100% local**. Please keep these non-negotiable constraints in mind for all pull requests:
 
 1. **Zero Bloat / Low Memory**:
    - No Electron, WebView2, CEF, or bundled multi-hundred-megabyte LLM runtimes.
-   - Keep `suowen-gui.exe` idle resident memory **< 5 MB PrivateBytes**.
+   - Keep `wispseek-gui.exe` idle resident memory **< 5 MB PrivateBytes**.
 2. **Permissive Licensing Only (`MIT OR Apache-2.0`)**:
    - No GPL/LGPL/AGPL crates or statically linked libraries.
    - Optional dynamic plugins (such as `pdfium.dll` Apache-2.0 or user-installed `7z.exe`) must always be loaded dynamically with graceful fallback.
 3. **Zero Outbound Telemetry**:
-   - SuoWen never phones home. Optional semantic reranking strictly enforces loopback-only (`127.0.0.1` / `[::1]` / `localhost`) endpoints.
+   - WispSeek never phones home. Optional semantic reranking strictly enforces loopback-only (`127.0.0.1` / `[::1]` / `localhost`) endpoints.
 4. **Disk-Friendly Design**:
    - Never duplicate full extracted text in SQLite (`bodies` tables are forbidden; use FTS5 `content=''` contentless index + metadata-only `files` table).
-   - Default to explicit whitelist roots and honor `.suowenignore` + battery-aware scheduling.
+   - Default to explicit whitelist roots and honor `.wispseekignore` + battery-aware scheduling.
 
 ## Local Development & Verification
 

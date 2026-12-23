@@ -229,7 +229,7 @@ pub fn run_subprocess_extract(
     }
 }
 
-/// Entrypoint executed when `suowen --extract-worker` is launched as an isolated subprocess.
+/// Entrypoint executed when `wispseek --extract-worker` is launched as an isolated subprocess.
 pub fn run_worker_stdio() -> i32 {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
@@ -928,7 +928,7 @@ fn extract_sqlite(path: &Path, max_bytes: usize) -> ExtractResponse {
         Err(err) => return err_response("parse", format!("open sqlite failed: {err}")),
     };
 
-    // Guard against recursively indexing a SuoWen index database.
+    // Guard against recursively indexing a WispSeek index database.
     let is_self_index: bool = conn
         .query_row(
             "SELECT 1 FROM meta WHERE key = 'tokenizer_version' LIMIT 1",
@@ -937,7 +937,7 @@ fn extract_sqlite(path: &Path, max_bytes: usize) -> ExtractResponse {
         )
         .unwrap_or(false);
     if is_self_index {
-        return err_response("unsupported", "skipping SuoWen index database");
+        return err_response("unsupported", "skipping WispSeek index database");
     }
 
     let mut tables = Vec::new();
@@ -1580,7 +1580,7 @@ pub fn detect_pdfium_path() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn find_pdfium_dll() -> Option<PathBuf> {
-    if let Ok(env_p) = std::env::var("SUOWEN_PDFIUM_PATH") {
+    if let Ok(env_p) = std::env::var("WISPSEEK_PDFIUM_PATH") {
         let trimmed = env_p.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);

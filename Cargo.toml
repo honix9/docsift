@@ -1,9 +1,9 @@
 [package]
-name = "suowen"
+name = "wispseek"
 version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "SuoWen - lightweight, low-memory local full-text search engine"
+description = "WispSeek - lightweight, low-memory local full-text search engine"
 
 [dependencies]
 calamine = "0.30"

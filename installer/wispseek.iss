@@ -1,0 +1,67 @@
+; WispSeek Windows Installer Script (Inno Setup 6)
+; Clean per-user/system install with residue-free uninstaller (M6-1).
+
+#define AppName "WispSeek"
+#define AppVersion "0.2.0"
+#define AppPublisher "WispSeek Open Source"
+#define AppExeGui "wispseek-gui.exe"
+#define AppExeCli "wispseek.exe"
+
+[Setup]
+AppId={{B7F4D8C1-92A4-4E6B-8D1E-5A9F2C4E1088}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppPublisher={#AppPublisher}
+DefaultDirName={localappdata}\Programs\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+OutputDir=..\dist
+OutputBaseFilename=WispSeek-Setup-{#AppVersion}-x64-Lite
+SetupIconFile=..\assets\wispseek.ico
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayIcon={app}\{#AppExeGui}
+CloseApplications=yes
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+Name: "autostart"; Description: "Launch WispSeek in system tray at Windows sign-in"; GroupDescription: "Startup:"; Flags: unchecked
+Name: "contextmenu"; Description: "Add 'Search with WispSeek' to Windows Explorer folder context menu"; GroupDescription: "Shell Integration:"
+
+[Files]
+Source: "..\dist\wispseek.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\wispseek-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README_ZH.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\FAQ.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeGui}"
+Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeGui}"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "WispSeek"; ValueData: """{app}\{#AppExeGui}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\WispSeekSearch"; ValueType: string; ValueData: "Search with WispSeek"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\WispSeekSearch"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExeGui}"",0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\WispSeekSearch\command"; ValueType: string; ValueData: """{app}\{#AppExeGui}"" --path ""%1"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\WispSeekSearch"; ValueType: string; ValueData: "Search with WispSeek"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\WispSeekSearch"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExeGui}"",0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\WispSeekSearch\command"; ValueType: string; ValueData: """{app}\{#AppExeGui}"" --path ""%V"""; Tasks: contextmenu
+
+[UninstallRun]
+Filename: "taskkill.exe"; Parameters: "/F /IM wispseek-gui.exe"; Flags: runhidden; RunOnceId: "KillWispSeekGui"
+Filename: "taskkill.exe"; Parameters: "/F /IM wispseek.exe"; Flags: runhidden; RunOnceId: "KillWispSeekCli"
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\WispSeek"
+Type: filesandordirs; Name: "{app}"

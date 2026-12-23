@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
-use suowen::extractor::{route_extractor, ExtractorKind};
-use suowen::index::Store;
+use wispseek::extractor::{route_extractor, ExtractorKind};
+use wispseek::index::Store;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -23,7 +23,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "suowen-ext30-{label}-{}-{nanos}",
+        "wispseek-ext30-{label}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -108,7 +108,7 @@ fn thirty_sampled_extensions_are_either_searchable_or_tracked_unsupported() {
     }
 
     let mut store = Store::open(db_dir.join("ext30.db")).expect("open db");
-    store.set_worker_exe(PathBuf::from(env!("CARGO_BIN_EXE_suowen")));
+    store.set_worker_exe(PathBuf::from(env!("CARGO_BIN_EXE_wispseek")));
     store.add_root(&root).expect("add root");
     let stats = store.scan().expect("scan");
     assert_eq!(stats.seen, 60);

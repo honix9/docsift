@@ -8,17 +8,19 @@ mod m5_tests {
     use std::process::Command;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use suowen::extractor::DEFAULT_MAX_BYTES;
-    use suowen::index::{SearchFilter, Store};
-    use suowen::subproc::run_subprocess_extract;
+    use wispseek::extractor::DEFAULT_MAX_BYTES;
+    use wispseek::index::{SearchFilter, Store};
+    use wispseek::subproc::run_subprocess_extract;
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("suowen-m5-{label}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "wispseek-m5-{label}-{}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
@@ -38,7 +40,7 @@ for ($i = 0; $i -lt 20; $i++) {
     $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
     $font = New-Object System.Drawing.Font("Microsoft YaHei", 28)
     $brush = [System.Drawing.Brushes]::Black
-    $label = "SuoWen 截图测试 SCREEN_{0:D2}" -f $i
+    $label = "WispSeek 截图测试 SCREEN_{0:D2}" -f $i
     $g.DrawString($label, $font, $brush, 40, 80)
     $path = Join-Path $outDir ("shot_{0:D2}.png" -f $i)
     $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
@@ -110,7 +112,7 @@ for ($i = 0; $i -lt 20; $i++) {
 
     #[test]
     fn ocr_twenty_screenshots_under_three_seconds_and_filter_by_dimensions() {
-        let exe = PathBuf::from(env!("CARGO_BIN_EXE_suowen"));
+        let exe = PathBuf::from(env!("CARGO_BIN_EXE_wispseek"));
         let root = make_temp_dir("shots");
         let db_dir = make_temp_dir("db");
 
