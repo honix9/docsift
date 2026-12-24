@@ -8,6 +8,7 @@ WispSeek **v0.3.1** adds a zero-bloat, privacy-respecting native auto-updater fo
 
 ### 1. Native WinHTTP Auto-Updater (Zero Heavy Dependencies)
 - Built directly on Windows `WinHTTP` (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`), automatically inheriting Windows system proxy, PAC, and TLS certificates with only ~42 KB CLI overhead.
+- **Zero-Rate-Limit Fallback**: automatically falls back to `github.com/.../releases/latest` `302` redirect detection whenever `api.github.com` returns HTTP 403/429 (common on shared VPN/proxy exit IPs).
 - **Strict Security**:
   - Enforces HTTPS-only and a strict GitHub host allowlist (`api.github.com`, `github.com`, `*.githubusercontent.com`) across both initial requests and every manual redirect hop.
   - Verifies every downloaded package against `SHA256SUMS.txt` using pure-Rust FIPS 180-4 SHA-256 before executing; mismatches are rejected and deleted automatically.
@@ -28,8 +29,8 @@ WispSeek **v0.3.1** adds a zero-bloat, privacy-respecting native auto-updater fo
 
 | File | Size | SHA-256 |
 |---|---:|---|
-| `WispSeek-Setup-0.3.1-x64-Full.exe` *(Recommended · Full PDFium Installer)* | 7.31 MB | `1947eb9c77808a4a3f3c056920611b8028e68b3e1af19bda2b82a87ceb80f7a2` |
-| `WispSeek-Setup-0.3.1-x64-Lite.exe` *(Lite Installer)* | 4.56 MB | `e4266b1869e87ea758df73d5a8d1a1cb4be5c89c0a3d7db93b07e0f4cd0c97b1` |
-| `WispSeek-0.3.1-windows-x64-full-pdfium.zip` *(Portable · Full PDFium)* | 9.20 MB | `61a31ea7fcaec53e53cfb19a685ae8b1fda847ecdfa3754fadcf3d417302cd6e` |
-| `WispSeek-0.3.1-windows-x64-portable.zip` *(Portable · Lite)* | 5.40 MB | `22a9ba4870b40dba41484e9d4d0d4b35c7d2f5461dbb6b5767334198dd4459b7` |
+| `WispSeek-Setup-0.3.1-x64-Full.exe` *(Recommended · Full PDFium Installer)* | 7.31 MB | `58fcfb6432c3b2b0fb5009ad14d53b7494d6cced785e7e1d62f661d19a9695de` |
+| `WispSeek-Setup-0.3.1-x64-Lite.exe` *(Lite Installer)* | 4.56 MB | `badf2f79a62184d9bd535e1b712f14773caf3add90261a2624764a72f821ef48` |
+| `WispSeek-0.3.1-windows-x64-full-pdfium.zip` *(Portable · Full PDFium)* | 9.20 MB | `901228480b53d172147ec13263cda1ca10f1ad42a8d679e42bdd9ebaae3dd4dd` |
+| `WispSeek-0.3.1-windows-x64-portable.zip` *(Portable · Lite)* | 5.40 MB | `af4410c7e87bd641435cf13c5f827c59bed3c4e2c375feb9dde2d22b3780fe05` |
 | `SHA256SUMS.txt` | 415 B | Checksum manifest |

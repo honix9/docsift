@@ -24,7 +24,7 @@ Installers:
     InstallerType: inno
     Scope: user
     InstallerUrl: https://github.com/honix9/wispseek/releases/download/v0.3.1/WispSeek-Setup-0.3.1-x64-Full.exe
-    InstallerSha256: 1947EB9C77808A4A3F3C056920611B8028E68B3E1AF19BDA2B82A87CEB80F7A2
+    InstallerSha256: 58FCFB6432C3B2B0FB5009AD14D53B7494D6CCED785E7E1D62F661D19A9695DE
     InstallerSwitches:
       Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
       SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART

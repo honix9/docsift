@@ -22,6 +22,9 @@ pub const GITHUB_REPO: &str = "honix9/wispseek";
 /// Latest release API endpoint.
 pub const RELEASES_LATEST_API: &str =
     "https://api.github.com/repos/honix9/wispseek/releases/latest";
+/// Zero-rate-limit web redirect endpoint used automatically when `api.github.com`
+/// returns HTTP 403/429 (common on shared VPN/proxy exit IPs).
+pub const RELEASES_LATEST_WEB: &str = "https://github.com/honix9/wispseek/releases/latest";
 /// Public browser-facing releases URL for fallback links.
 pub const RELEASES_PAGE_URL: &str = "https://github.com/honix9/wispseek/releases";
 /// Minimum interval (seconds) between automatic background update checks (24h).
@@ -368,19 +371,81 @@ pub fn evaluate_release_json(
     }))
 }
 
-/// Checks GitHub Releases API for a newer version matching the running edition.
+/// Evaluates a `https://github.com/<repo>/releases/tag/<tag>` redirect URL when
+/// the JSON API is rate-limited (HTTP 403/429) on shared proxy/VPN IPs.
+pub fn evaluate_release_tag_fallback(
+    redirect_url: &str,
+    current_version: &str,
+    edition: InstallEdition,
+) -> Result<UpdateCheckOutcome, String> {
+    validate_update_url(redirect_url)?;
+    let (_, after) = redirect_url
+        .split_once("/releases/tag/")
+        .ok_or_else(|| "未能从 GitHub 重定向链接解析最新版本号".to_string())?;
+    let tag_name = after
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tag_name.is_empty() {
+        return Err("GitHub 重定向标签为空".to_string());
+    }
+    let cur = SemVer::parse(current_version)
+        .ok_or_else(|| format!("当前版本号格式异常：{current_version}"))?;
+    let latest_ver =
+        SemVer::parse(&tag_name).ok_or_else(|| format!("远程版本号格式异常：{tag_name}"))?;
+    let norm_latest = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let norm_cur = current_version.trim_start_matches(['v', 'V']).to_string();
+    if !latest_ver.is_newer_than(&cur) {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current: norm_cur,
+            latest: norm_latest,
+        });
+    }
+    let asset_name = edition.expected_asset_name(&norm_latest);
+    let asset_url =
+        format!("https://github.com/{GITHUB_REPO}/releases/download/{tag_name}/{asset_name}");
+    let sha_url =
+        format!("https://github.com/{GITHUB_REPO}/releases/download/{tag_name}/SHA256SUMS.txt");
+    validate_update_url(&asset_url)?;
+    validate_update_url(&sha_url)?;
+    Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
+        version: norm_latest,
+        tag_name: tag_name.clone(),
+        name: format!("WispSeek {tag_name}"),
+        body: "当前出口 IP 已触发 GitHub API 匿名限流，已自动通过无限制通道检测到新版本。\n\n点击「去 GitHub 查看」可浏览完整更新日志；点击「立即下载并更新」仍会自动核对 SHA256SUMS.txt 完整性。".to_string(),
+        html_url: redirect_url.to_string(),
+        asset_name,
+        asset_url,
+        asset_size: 0,
+        sha256sums_url: Some(sha_url),
+        edition,
+    }))
+}
+
+/// Checks GitHub Releases for a newer version matching the running edition.
+/// Automatically falls back to `github.com/.../releases/latest` 302 redirect
+/// when `api.github.com` returns HTTP 403/429 (e.g. shared proxy/VPN rate limit).
 pub fn check_for_update(
     current_version: &str,
     exe_dir: &Path,
 ) -> Result<UpdateCheckOutcome, String> {
     let edition = detect_edition(exe_dir);
-    let bytes = http_get_bytes(
+    match http_get_bytes(
         RELEASES_LATEST_API,
         "application/vnd.github+json",
         current_version,
         8_000,
-    )?;
-    evaluate_release_json(&bytes, current_version, edition)
+    ) {
+        Ok(bytes) => evaluate_release_json(&bytes, current_version, edition),
+        Err(api_err) if api_err.contains("HTTP 403") || api_err.contains("HTTP 429") => {
+            let loc =
+                transport::probe_redirect_location(RELEASES_LATEST_WEB, current_version, 8_000)?;
+            evaluate_release_tag_fallback(&loc, current_version, edition)
+        }
+        Err(api_err) => Err(api_err),
+    }
 }
 
 /// Downloads `info.sha256sums_url` and `info.asset_url`, verifies SHA-256 strictly,
@@ -1091,11 +1156,114 @@ mod transport {
 
         Err("HTTPS 重定向次数超过上限".to_string())
     }
+
+    pub fn probe_redirect_location(
+        url: &str,
+        current_version: &str,
+        timeout_ms: i32,
+    ) -> Result<String, String> {
+        let parsed = validate_update_url(url)?;
+        let ua = to_wide(&format!("WispSeek/{current_version}"));
+        let session = unsafe {
+            let mut h = WinHttpOpen(
+                ua.as_ptr(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                null(),
+                null(),
+                0,
+            );
+            if h.is_null() {
+                h = WinHttpOpen(
+                    ua.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    null(),
+                    null(),
+                    0,
+                );
+            }
+            if h.is_null() {
+                return Err(format!("初始化 WinHTTP 失败（错误码 {}）", GetLastError()));
+            }
+            WinHttpSetTimeouts(h, timeout_ms, timeout_ms, timeout_ms, timeout_ms * 2);
+            HInternet(h)
+        };
+        let host_w = to_wide(&parsed.host);
+        let path_w = to_wide(&parsed.path_and_query);
+        let method = to_wide("HEAD");
+
+        let conn = unsafe {
+            let h = WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0);
+            if h.is_null() {
+                return Err(format!(
+                    "连接 {} 失败（错误码 {}）",
+                    parsed.host,
+                    GetLastError()
+                ));
+            }
+            HInternet(h)
+        };
+        let req = unsafe {
+            let h = WinHttpOpenRequest(
+                conn.0,
+                method.as_ptr(),
+                path_w.as_ptr(),
+                null(),
+                null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if h.is_null() {
+                return Err(format!("创建 HTTPS 请求失败（错误码 {}）", GetLastError()));
+            }
+            let mut policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            WinHttpSetOption(
+                h,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&mut policy as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            HInternet(h)
+        };
+        unsafe {
+            if WinHttpSendRequest(req.0, null(), 0, null_mut(), 0, 0, 0) == 0 {
+                return Err(format!("无法连接 GitHub（错误码 {}）", GetLastError()));
+            }
+            if WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+                return Err(format!("等待 GitHub 响应失败（错误码 {}）", GetLastError()));
+            }
+            let mut status_code: u32 = 0;
+            let mut status_len = std::mem::size_of::<u32>() as u32;
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut status_code as *mut u32).cast(),
+                &mut status_len,
+                null_mut(),
+            );
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                let loc = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
+                    .ok_or_else(|| "GitHub 重定向缺少 Location 头".to_string())?;
+                validate_update_url(&loc)?;
+                Ok(loc)
+            } else {
+                Err(format!("GitHub 返回非预期状态 HTTP {status_code}"))
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod transport {
     use super::*;
+
+    pub fn probe_redirect_location(
+        _url: &str,
+        _current_version: &str,
+        _timeout_ms: i32,
+    ) -> Result<String, String> {
+        Err("内置自动更新网络传输目前仅在 Windows 上启用".to_string())
+    }
 
     pub fn fetch_streaming<W, F>(
         _initial_url: &str,
@@ -1284,6 +1452,32 @@ short  broken.exe
         let up_to_date =
             evaluate_release_json(json, "0.3.1", InstallEdition::InstalledFull).unwrap();
         assert!(matches!(up_to_date, UpdateCheckOutcome::UpToDate { .. }));
+
+        // Verify zero-rate-limit 302 redirect fallback parser
+        let fb = evaluate_release_tag_fallback(
+            "https://github.com/honix9/wispseek/releases/tag/v0.3.2",
+            "0.3.1",
+            InstallEdition::InstalledFull,
+        )
+        .unwrap();
+        match fb {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.version, "0.3.2");
+                assert_eq!(info.asset_name, "WispSeek-Setup-0.3.2-x64-Full.exe");
+                assert!(info
+                    .sha256sums_url
+                    .unwrap()
+                    .ends_with("/v0.3.2/SHA256SUMS.txt"));
+            }
+            _ => panic!("expected UpdateAvailable from redirect fallback"),
+        }
+        let fb_same = evaluate_release_tag_fallback(
+            "https://github.com/honix9/wispseek/releases/tag/v0.3.1",
+            "0.3.1",
+            InstallEdition::InstalledFull,
+        )
+        .unwrap();
+        assert!(matches!(fb_same, UpdateCheckOutcome::UpToDate { .. }));
     }
 
     #[test]
