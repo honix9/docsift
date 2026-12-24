@@ -213,6 +213,60 @@ impl Gdip {
         });
     }
 
+    /// Fills and optionally strokes an anti-aliased rounded rectangle with explicit alpha (0..=255),
+    /// used for subtle macOS drop shadows and translucent halos.
+    pub unsafe fn round_rect_alpha(
+        &self,
+        hdc: HDC,
+        rc: &RECT,
+        radius: f32,
+        fill_clr: Option<(u32, u8)>,
+        stroke: Option<(u32, u8, f32)>,
+    ) {
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        if w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        self.with_graphics(hdc, |g| {
+            let inset = stroke.map(|(_, _, sw)| sw * 0.5).unwrap_or(0.0);
+            let path = self.build_round_path(
+                rc.left as f32 + inset,
+                rc.top as f32 + inset,
+                (w - inset * 2.0 - 0.5).max(1.0),
+                (h - inset * 2.0 - 0.5).max(1.0),
+                radius,
+            );
+            if path.is_null() {
+                return;
+            }
+            if let Some((fill, alpha)) = fill_clr {
+                let mut brush: *mut c_void = null_mut();
+                if (self.create_solid_fill)(colorref_to_argb(fill, alpha), &mut brush) == 0
+                    && !brush.is_null()
+                {
+                    let _ = (self.fill_path)(g, brush, path);
+                    let _ = (self.delete_brush)(brush);
+                }
+            }
+            if let Some((stroke_clr, alpha, width)) = stroke {
+                let mut pen: *mut c_void = null_mut();
+                if (self.create_pen1)(
+                    colorref_to_argb(stroke_clr, alpha),
+                    width,
+                    UNIT_PIXEL,
+                    &mut pen,
+                ) == 0
+                    && !pen.is_null()
+                {
+                    let _ = (self.draw_path)(g, pen, path);
+                    let _ = (self.delete_pen)(pen);
+                }
+            }
+            let _ = (self.delete_path)(path);
+        });
+    }
+
     unsafe fn make_round_pen(&self, clr: u32, width: f32) -> *mut c_void {
         let mut pen: *mut c_void = null_mut();
         if (self.create_pen1)(colorref_to_argb(clr, 255), width, UNIT_PIXEL, &mut pen) == 0

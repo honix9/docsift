@@ -1,7 +1,10 @@
 //! Design token system for WispSeek native Win32 UI.
 //!
-//! Light: "Archival Vellum & Prussian Ink"
-//! Dark:  "Darkroom Loupe & Cobalt Blueprint"
+//! Styled after Apple Human Interface Guidelines (macOS Finder / Notes Clarity):
+//! - Light: "macOS Finder & Notes Clarity" — #F5F5F7 soft sidebar/toolbar, #FFFFFF pure paper,
+//!   #007AFF / #0071EC Apple System Blue (WCAG AA >= 4.5:1 verified), recessed segmented controls.
+//! - Dark:  "macOS Dark Appearance" — #1C1C1E elevated sidebar/chrome, #141416 calm dark paper,
+//!   #0A84FF / #0974DF Apple Dark System Blue.
 
 /// Converts standard 8-bit RGB channels into Win32 `COLORREF` (`0x00BB_GGRR`).
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -22,11 +25,20 @@ pub struct Palette {
     pub is_dark: bool,
     // Architectural surfaces
     pub chrome_bg: u32,
+    pub sidebar_bg: u32,
     pub surface: u32,
     pub surface_elevated: u32,
     pub surface_alt: u32,
     pub surface_hover: u32,
     pub surface_active: u32,
+    pub search_bg: u32,
+    pub segment_track: u32,
+    pub segment_selected: u32,
+    pub segment_border: u32,
+    pub pill_bg: u32,
+    pub pill_hover: u32,
+    pub row_selected_bg: u32,
+    pub row_hover_bg: u32,
     pub thumb_mat: u32,
     pub footer_bg: u32,
     // Structural hairlines & borders
@@ -39,8 +51,9 @@ pub struct Palette {
     pub ink_secondary: u32,
     pub ink_muted: u32,
     pub ink_disabled: u32,
-    // Brand Prussian Ink / Cobalt Blueprint
+    // Apple System Blue accent (accent=ring/icons, accent_btn>=4.5:1 white text, accent_text>=4.5:1 on light/tint)
     pub accent: u32,
+    pub accent_text: u32,
     pub accent_btn: u32,
     pub accent_btn_hover: u32,
     pub accent_btn_down: u32,
@@ -63,106 +76,126 @@ pub struct Palette {
 
 pub const LIGHT: Palette = Palette {
     is_dark: false,
-    chrome_bg: rgb(244, 245, 247), // #F4F5F7 cool mineral stone rail
-    surface: rgb(255, 255, 255),   // #FFFFFF optical archival paper
-    surface_elevated: rgb(255, 255, 255), // #FFFFFF crisp search field / buttons
-    surface_alt: rgb(249, 250, 251), // #F9FAFB subtle alternating ledger row
-    surface_hover: rgb(237, 241, 247), // #EDF1F7 quiet hover tint
-    surface_active: rgb(228, 236, 247), // #E4ECF7 selected row wash
-    thumb_mat: rgb(241, 243, 246), // #F1F3F6 proof contact-sheet mat
-    footer_bg: rgb(240, 242, 245), // #F0F2F5 quiet telemetry bar
+    chrome_bg: rgb(245, 245, 247),  // #F5F5F7 Apple macOS light toolbar
+    sidebar_bg: rgb(245, 245, 247), // #F5F5F7 Apple Finder/Notes calm sidebar
+    surface: rgb(255, 255, 255),    // #FFFFFF pure archival reading paper
+    surface_elevated: rgb(255, 255, 255), // #FFFFFF focused fields & elevated cards
+    surface_alt: rgb(249, 249, 251), // #F9F9FB quiet zebra (stack mode)
+    surface_hover: rgb(235, 235, 240), // #EBEBF0 gentle Apple neutral hover
+    surface_active: rgb(225, 225, 232), // #E1E1E8 active press tint
+    search_bg: rgb(233, 233, 238),  // #E9E9EE recessed Spotlight/Finder search capsule
+    segment_track: rgb(229, 229, 234), // #E5E5EA Apple systemGray5 segmented track
+    segment_selected: rgb(255, 255, 255), // #FFFFFF elevated floating active segment
+    segment_border: rgb(209, 209, 214), // #D1D1D6 Apple systemGray4 crisp capsule rim
+    pill_bg: rgb(235, 235, 240),    // #EBEBF0 quiet borderless filter pill
+    pill_hover: rgb(224, 224, 231), // #E0E0E7 filter pill hover
+    row_selected_bg: rgb(216, 234, 255), // #D8EAFF macOS Notes/Finder inset blue selection
+    row_hover_bg: rgb(234, 234, 239), // #EAEAEF macOS inset sidebar hover capsule
+    thumb_mat: rgb(242, 242, 247),  // #F2F2F7 Apple systemGray6 proof mat
+    footer_bg: rgb(245, 245, 247),  // #F5F5F7 unified quiet bottom bar
 
-    hairline: rgb(222, 226, 233),     // #DEE2E9 structural 1px divider
-    row_divider: rgb(238, 241, 245),  // #EEF1F5 barely-there ledger rule
-    border: rgb(203, 210, 220),       // #CBD2DC resting control outline
-    border_hover: rgb(163, 174, 190), // #A3AEBE hovered outline
+    hairline: rgb(226, 226, 231),     // #E2E2E7 delicate Apple separator
+    row_divider: rgb(232, 232, 237),  // #E8E8ED inset row separator
+    border: rgb(209, 209, 214),       // #D1D1D6 Apple systemGray4 outline
+    border_hover: rgb(174, 174, 178), // #AEAEB2 Apple systemGray2 hover outline
 
-    ink_primary: rgb(22, 27, 34),    // #161B22 deep archival ink
-    ink_secondary: rgb(74, 85, 101), // #4A5565 legible secondary ink
-    ink_muted: rgb(121, 132, 148),   // #798494 paths, timestamps, hints
-    ink_disabled: rgb(172, 180, 192),
+    ink_primary: rgb(29, 29, 31), // #1D1D1F Apple hardware near-black ink
+    ink_secondary: rgb(82, 82, 87), // #525257 >= 4.5:1 secondary label
+    ink_muted: rgb(118, 118, 124), // #76767C >= 4.5:1 on white, quiet metadata
+    ink_disabled: rgb(174, 174, 178),
 
-    accent: rgb(27, 59, 111),          // #1B3B6F Prussian Blueprint Ink
-    accent_btn: rgb(27, 59, 111),      // #1B3B6F primary action fill
-    accent_btn_hover: rgb(21, 47, 90), // #152F5A primary hover
-    accent_btn_down: rgb(15, 35, 68),  // #0F2344 primary pressed
-    accent_ink: rgb(255, 255, 255),    // #FFFFFF ink on accent
-    accent_soft: rgb(232, 239, 249),   // #E8EFF9 active chip / focus wash
+    accent: rgb(0, 122, 255),     // #007AFF Apple System Blue (rings/icons)
+    accent_text: rgb(0, 98, 206), // #0062CE Apple HIG computed >= 4.5:1 text blue
+    accent_btn: rgb(0, 113, 236), // #0071EC Apple HIG computed >= 4.5:1 prominent fill
+    accent_btn_hover: rgb(0, 98, 206), // #0062CE hover fill
+    accent_btn_down: rgb(0, 81, 173), // #0051AD pressed fill
+    accent_ink: rgb(255, 255, 255), // #FFFFFF ink on accent
+    accent_soft: rgb(224, 239, 255), // #E0EFFF Apple tinted pill fill
 
-    highlight_bg: rgb(253, 230, 138), // #FDE68A optical yellow highlighter
-    highlight_ink: rgb(22, 27, 34),
+    highlight_bg: rgb(254, 235, 160), // warm Apple Notes yellow highlighter
+    highlight_ink: rgb(29, 29, 31),
     highlight_palette: [
-        (rgb(253, 230, 138), rgb(22, 27, 34)),  // 0: Warm Amber
-        (rgb(186, 230, 253), rgb(12, 74, 110)), // 1: Soft Cyan
-        (rgb(187, 247, 208), rgb(20, 83, 45)),  // 2: Soft Mint
-        (rgb(254, 205, 211), rgb(136, 19, 55)), // 3: Soft Rose
-        (rgb(221, 214, 254), rgb(76, 29, 149)), // 4: Soft Lavender
+        (rgb(254, 235, 160), rgb(29, 29, 31)),  // 0: Apple Notes Amber
+        (rgb(189, 232, 255), rgb(0, 64, 128)),  // 1: Apple Sky Cyan
+        (rgb(194, 245, 214), rgb(16, 86, 44)),  // 2: Apple Mint Green
+        (rgb(255, 209, 218), rgb(138, 18, 48)), // 3: Apple Rose Pink
+        (rgb(225, 217, 255), rgb(72, 34, 148)), // 4: Apple Indigo Lavender
     ],
     highlight_pdf_rgb: [
-        (250, 204, 21),  // Warm Amber
-        (56, 189, 248),  // Soft Cyan
-        (74, 222, 128),  // Soft Mint
-        (251, 113, 133), // Soft Rose
-        (167, 139, 250), // Soft Lavender
+        (255, 204, 0), // Apple Yellow
+        (0, 192, 232), // Apple Cyan
+        (52, 199, 89), // Apple Green
+        (255, 45, 85), // Apple Pink
+        (97, 85, 245), // Apple Indigo
     ],
 
-    status_ok: rgb(21, 128, 61),    // #15803D live monitor dot
-    status_warn: rgb(180, 83, 9),   // #B45309 paused / scanning dot
-    danger: rgb(185, 28, 28),       // #B91C1C stop sync / reset
-    danger_hover: rgb(153, 27, 27), // #991B1B
-    danger_soft: rgb(254, 242, 242),
+    status_ok: rgb(52, 199, 89),    // #34C759 Apple System Green
+    status_warn: rgb(255, 149, 0),  // #FF9500 Apple System Orange
+    danger: rgb(222, 51, 42),       // #DE332A Apple HIG computed >= 4.5:1 red fill
+    danger_hover: rgb(196, 39, 31), // #C4271F
+    danger_soft: rgb(255, 237, 236),
 };
 
 pub const DARK: Palette = Palette {
     is_dark: true,
-    chrome_bg: rgb(19, 22, 27),        // #13161B darkroom chrome
-    surface: rgb(24, 28, 35),          // #181C23 darkroom paper / ledger
-    surface_elevated: rgb(32, 37, 46), // #20252E elevated search field / controls
-    surface_alt: rgb(27, 32, 40),      // #1B2028 subtle zebra ledger row
-    surface_hover: rgb(37, 44, 56),    // #252C38 hover wash
-    surface_active: rgb(28, 44, 68),   // #1C2C44 selected row wash
-    thumb_mat: rgb(18, 21, 26),        // #12151A proof mat
-    footer_bg: rgb(16, 19, 24),        // #101318 deep telemetry bar
+    chrome_bg: rgb(28, 28, 30),  // #1C1C1E Apple systemGray6 dark toolbar
+    sidebar_bg: rgb(28, 28, 30), // #1C1C1E Apple macOS dark sidebar
+    surface: rgb(20, 20, 22),    // #141416 calm dark reading surface
+    surface_elevated: rgb(44, 44, 46), // #2C2C2E Apple systemGray5 dark elevated
+    surface_alt: rgb(25, 25, 28), // #19191C subtle zebra (stack mode)
+    surface_hover: rgb(52, 52, 56), // #343438 dark neutral hover
+    surface_active: rgb(64, 64, 68), // #404044 dark pressed
+    search_bg: rgb(44, 44, 46),  // #2C2C2E dark recessed search capsule
+    segment_track: rgb(44, 44, 46), // #2C2C2E dark segmented track
+    segment_selected: rgb(72, 72, 74), // #48484A Apple systemGray3 dark active segment
+    segment_border: rgb(92, 92, 96), // #5C5C60 subtle top edge
+    pill_bg: rgb(44, 44, 46),    // #2C2C2E dark borderless filter pill
+    pill_hover: rgb(58, 58, 60), // #3A3A3C Apple systemGray4 dark hover
+    row_selected_bg: rgb(26, 56, 94), // #1A385E macOS Dark Finder blue selection
+    row_hover_bg: rgb(42, 42, 46), // #2A2A2E macOS Dark inset hover capsule
+    thumb_mat: rgb(18, 18, 20),  // #121214 proof mat
+    footer_bg: rgb(28, 28, 30),  // #1C1C1E unified dark bottom bar
 
-    hairline: rgb(41, 48, 60),      // #29303C structural 1px divider
-    row_divider: rgb(31, 36, 46),   // #1F242E barely-there ledger rule
-    border: rgb(56, 65, 81),        // #384151 resting control outline
-    border_hover: rgb(82, 95, 117), // #525F75 hovered outline
+    hairline: rgb(56, 56, 58),      // #38383A Apple dark separator
+    row_divider: rgb(44, 44, 46),   // #2C2C2E inset dark separator
+    border: rgb(68, 68, 72),        // #444448 dark outline
+    border_hover: rgb(99, 99, 102), // #636366 Apple systemGray2 dark
 
-    ink_primary: rgb(236, 240, 246),   // #ECF0F6 crisp archival snow
-    ink_secondary: rgb(164, 174, 189), // #A4AEBD readable secondary
-    ink_muted: rgb(110, 121, 138),     // #6E798A paths, timestamps, hints
-    ink_disabled: rgb(76, 85, 99),
+    ink_primary: rgb(245, 245, 247), // #F5F5F7 crisp Apple dark label
+    ink_secondary: rgb(174, 174, 178), // #AEAEB2 secondary label
+    ink_muted: rgb(142, 142, 147),   // #8E8E93 Apple systemGray
+    ink_disabled: rgb(99, 99, 102),
 
-    accent: rgb(91, 155, 255),    // #5B9BFF Luminous Cobalt Blueprint
-    accent_btn: rgb(42, 91, 174), // #2A5BAE high-contrast cobalt fill
-    accent_btn_hover: rgb(53, 106, 196), // #356AC4
-    accent_btn_down: rgb(33, 73, 142), // #21498E
+    accent: rgb(10, 132, 255),      // #0A84FF Apple Dark System Blue
+    accent_text: rgb(77, 163, 255), // #4DA3FF >= 4.5:1 dark blue text
+    accent_btn: rgb(9, 116, 223),   // #0974DF Apple HIG computed >= 4.5:1 fill
+    accent_btn_hover: rgb(28, 132, 238),
+    accent_btn_down: rgb(7, 94, 182),
     accent_ink: rgb(255, 255, 255),
-    accent_soft: rgb(28, 44, 68), // #1C2C44 active chip wash
+    accent_soft: rgb(24, 48, 82), // #183052 dark blue tinted pill
 
-    highlight_bg: rgb(112, 72, 12),    // #70480C darkroom amber loupe
-    highlight_ink: rgb(254, 243, 199), // #FEF3C7
+    highlight_bg: rgb(116, 78, 12),
+    highlight_ink: rgb(255, 244, 204),
     highlight_palette: [
-        (rgb(112, 72, 12), rgb(254, 243, 199)), // 0: Darkroom Amber
-        (rgb(12, 74, 110), rgb(224, 242, 254)), // 1: Deep Cyan
-        (rgb(20, 83, 45), rgb(220, 252, 231)),  // 2: Deep Mint
-        (rgb(136, 19, 55), rgb(255, 228, 230)), // 3: Deep Rose
-        (rgb(76, 29, 149), rgb(237, 233, 254)), // 4: Deep Lavender
+        (rgb(116, 78, 12), rgb(255, 244, 204)), // 0: Dark Amber
+        (rgb(14, 78, 118), rgb(224, 242, 254)), // 1: Dark Cyan
+        (rgb(20, 86, 48), rgb(220, 252, 231)),  // 2: Dark Mint
+        (rgb(138, 22, 56), rgb(255, 228, 232)), // 3: Dark Rose
+        (rgb(74, 34, 148), rgb(237, 233, 254)), // 4: Dark Indigo
     ],
     highlight_pdf_rgb: [
-        (250, 204, 21),
-        (56, 189, 248),
-        (74, 222, 128),
-        (251, 113, 133),
-        (167, 139, 250),
+        (255, 214, 10),
+        (60, 211, 254),
+        (48, 209, 88),
+        (255, 55, 95),
+        (109, 124, 255),
     ],
 
-    status_ok: rgb(52, 211, 153),   // #34D399
-    status_warn: rgb(251, 191, 36), // #FBBF24
-    danger: rgb(220, 38, 38),       // #DC2626
-    danger_hover: rgb(185, 28, 28),
-    danger_soft: rgb(52, 24, 28),
+    status_ok: rgb(48, 209, 88),    // #30D158 Apple Dark Green
+    status_warn: rgb(255, 159, 10), // #FF9F0A Apple Dark Orange
+    danger: rgb(216, 59, 49),       // #D83B31 Apple HIG computed >= 4.5:1 dark red
+    danger_hover: rgb(235, 74, 64),
+    danger_soft: rgb(58, 24, 26),
 };
 
 pub fn palette(dark: bool) -> &'static Palette {

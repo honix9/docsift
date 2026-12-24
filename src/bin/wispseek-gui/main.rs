@@ -51,11 +51,12 @@ mod win_gui {
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW,
-        EndPaint, FillRect, GetDeviceCaps, GetStockObject, InvalidateRect, ScreenToClient,
-        SelectObject, SetBkColor, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
-        DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGPIXELSX,
-        PAINTSTRUCT, TRANSPARENT, WHITE_BRUSH,
+        EndPaint, FillRect, GetDeviceCaps, GetStockObject, InvalidateRect, RedrawWindow,
+        ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+        DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT,
+        HGDIOBJ, LOGPIXELSX, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+        RDW_UPDATENOW, TRANSPARENT, WHITE_BRUSH,
     };
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
@@ -132,7 +133,7 @@ mod win_gui {
     use crate::gfx::{
         draw_hairline, draw_rect_outline, fill_solid, gdi_round_rect, Gdip, OffscreenCanvas,
     };
-    use crate::theme::{dip, file_badge, palette, Palette};
+    use crate::theme::{dip, file_badge, palette, rgb, Palette};
 
     // RichEdit & Win32 extended message constants
     const EM_EXLINEFROMCHAR_MSG: u32 = 0x0436;
@@ -441,6 +442,7 @@ mod win_gui {
         chrome: HBRUSH,
         surface: HBRUSH,
         surface_elevated: HBRUSH,
+        search_rest: HBRUSH,
         footer: HBRUSH,
     }
 
@@ -450,6 +452,7 @@ mod win_gui {
                 chrome: CreateSolidBrush(pal.chrome_bg),
                 surface: CreateSolidBrush(pal.surface),
                 surface_elevated: CreateSolidBrush(pal.surface_elevated),
+                search_rest: CreateSolidBrush(pal.search_bg),
                 footer: CreateSolidBrush(pal.footer_bg),
             }
         }
@@ -459,6 +462,7 @@ mod win_gui {
                 self.chrome,
                 self.surface,
                 self.surface_elevated,
+                self.search_rest,
                 self.footer,
             ] {
                 if !b.is_null() {
@@ -468,6 +472,7 @@ mod win_gui {
             self.chrome = null_mut();
             self.surface = null_mut();
             self.surface_elevated = null_mut();
+            self.search_rest = null_mut();
             self.footer = null_mut();
         }
     }
@@ -575,6 +580,8 @@ mod win_gui {
         rc_command_band: RECT,
         rc_search_box: RECT,
         rc_filter_rail: RECT,
+        rc_cat_track: RECT,
+        rc_mode_track: RECT,
         rc_list_area: RECT,
         splitter_y: i32,
         rc_dossier_header: RECT,
@@ -1250,7 +1257,7 @@ mod win_gui {
                 0,
                 (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
             );
-            set_listview_row_height(hwnd_list, dip(if init_side_by_side { 88 } else { 34 }, dpi));
+            set_listview_row_height(hwnd_list, dip(if init_side_by_side { 92 } else { 34 }, dpi));
             insert_column(hwnd_list, 0, "文件名", dip(230, dpi), LVCFMT_LEFT);
             insert_column(hwnd_list, 1, "命中片段", dip(360, dpi), LVCFMT_LEFT);
             insert_column(hwnd_list, 2, "大小", dip(84, dpi), LVCFMT_RIGHT);
@@ -1651,6 +1658,8 @@ mod win_gui {
                     rc_command_band: zeroed(),
                     rc_search_box: zeroed(),
                     rc_filter_rail: zeroed(),
+                    rc_cat_track: zeroed(),
+                    rc_mode_track: zeroed(),
                     rc_list_area: zeroed(),
                     splitter_y: 380,
                     rc_dossier_header: zeroed(),
@@ -1803,10 +1812,14 @@ mod win_gui {
                     };
                     let st = b.as_mut()?;
                     st.search_focused = focused;
-                    Some((st.hwnd_main, st.rc_search_box))
+                    Some((st.hwnd_main, st.rc_search_box, st.hwnd_btn_clear))
                 });
-                if let Some((hm, rc)) = main_rc {
+                if let Some((hm, rc, h_clear)) = main_rc {
                     InvalidateRect(hm, &rc, 0);
+                    InvalidateRect(hwnd, null(), 1);
+                    if !h_clear.is_null() {
+                        InvalidateRect(h_clear, null(), 0);
+                    }
                 }
             }
             WM_KEYDOWN => {
@@ -2233,10 +2246,15 @@ mod win_gui {
                 let info = STATE.with(|c| {
                     c.try_borrow().ok().and_then(|b| {
                         let st = b.as_ref()?;
-                        Some((palette(st.dark_mode), st.hwnd_list, st.hits.len()))
+                        Some((
+                            palette(st.dark_mode),
+                            st.side_by_side,
+                            st.hwnd_list,
+                            st.hits.len(),
+                        ))
                     })
                 });
-                if let Some((pal, hl, cnt)) = info {
+                if let Some((pal, side_by_side, hl, cnt)) = info {
                     let mut list_rc: RECT = zeroed();
                     GetClientRect(hl, &mut list_rc);
                     if cnt > 0 {
@@ -2260,7 +2278,15 @@ mod win_gui {
                                 right: list_rc.right,
                                 bottom: list_rc.bottom,
                             };
-                            fill_solid(nmcd.hdc, &blank, pal.surface);
+                            fill_solid(
+                                nmcd.hdc,
+                                &blank,
+                                if side_by_side {
+                                    pal.sidebar_bg
+                                } else {
+                                    pal.surface
+                                },
+                            );
                         }
                     }
                 }
@@ -2353,46 +2379,65 @@ mod win_gui {
                         & LVIS_SELECTED
                         != 0;
 
-                // Row background spanning full width
-                let row_bg = if selected {
-                    pal.surface_active
-                } else if hovered {
-                    pal.surface_hover
-                } else if row % 2 == 1 {
-                    pal.surface_alt
-                } else {
-                    pal.surface
-                };
-                fill_solid(hdc, &full_row_rc, row_bg);
-                draw_hairline(
-                    hdc,
-                    full_row_rc.left,
-                    full_row_rc.bottom - 1,
-                    full_row_rc.right,
-                    full_row_rc.bottom - 1,
-                    pal.row_divider,
-                );
-
-                // Selected 3px Prussian Ink / Cobalt left rail
-                if selected {
-                    let rail_rc = RECT {
-                        left: full_row_rc.left.max(0),
-                        top: full_row_rc.top,
-                        right: full_row_rc.left.max(0) + dip(3, dpi),
-                        bottom: full_row_rc.bottom - 1,
-                    };
-                    fill_solid(hdc, &rail_rc, pal.accent);
-                }
-
-                // Side-by-Side Mode: Rich Multi-Line Archival Result Card (Badge + Title + Size / 2-line Snippet / Folder + Date)
+                // Side-by-Side Mode: macOS Finder / Notes Sidebar with Inset Rounded Selection Pills
                 if side_by_side {
+                    fill_solid(hdc, &full_row_rc, pal.sidebar_bg);
+                    let inset_x = dip(8, dpi);
+                    let inset_y = dip(3, dpi);
+                    let pill_rc = RECT {
+                        left: full_row_rc.left.max(0) + inset_x,
+                        top: full_row_rc.top + inset_y,
+                        right: (full_row_rc.right - inset_x).max(full_row_rc.left + dip(40, dpi)),
+                        bottom: (full_row_rc.bottom - inset_y).max(full_row_rc.top + dip(20, dpi)),
+                    };
+                    if selected {
+                        if let Some(gp) = gdip_ptr {
+                            let rim = if pal.is_dark {
+                                Some((pal.accent, 90, 1.0))
+                            } else {
+                                Some((pal.accent, 36, 1.0))
+                            };
+                            (*gp).round_rect_alpha(
+                                hdc,
+                                &pill_rc,
+                                dip(10, dpi) as f32,
+                                Some((pal.row_selected_bg, 255)),
+                                rim,
+                            );
+                        } else {
+                            fill_solid(hdc, &pill_rc, pal.row_selected_bg);
+                        }
+                    } else if hovered {
+                        if let Some(gp) = gdip_ptr {
+                            (*gp).round_rect(
+                                hdc,
+                                &pill_rc,
+                                dip(10, dpi) as f32,
+                                Some(pal.row_hover_bg),
+                                None,
+                            );
+                        } else {
+                            fill_solid(hdc, &pill_rc, pal.row_hover_bg);
+                        }
+                    } else {
+                        // Delicate inset Apple separator (never touches sidebar edges)
+                        draw_hairline(
+                            hdc,
+                            full_row_rc.left.max(0) + dip(18, dpi),
+                            full_row_rc.bottom - 1,
+                            (full_row_rc.right - dip(18, dpi)).max(dip(24, dpi)),
+                            full_row_rc.bottom - 1,
+                            pal.row_divider,
+                        );
+                    }
+
                     SetBkMode(hdc, TRANSPARENT as i32);
-                    let pad_x = dip(14, dpi);
+                    let pad_x = dip(18, dpi);
                     let card_l = full_row_rc.left.max(0) + pad_x;
                     let card_r = (full_row_rc.right - pad_x).max(card_l + dip(80, dpi));
 
                     // Line 1: [BADGE] Filename (semibold) + right-aligned Size
-                    let line1_top = full_row_rc.top + dip(8, dpi);
+                    let line1_top = full_row_rc.top + dip(9, dpi);
                     let line1_bot = line1_top + dip(20, dpi);
                     let badge = file_badge(&hit.path, pal.is_dark);
                     let bw = dip(32, dpi);
@@ -2529,8 +2574,8 @@ mod win_gui {
                     }
 
                     // Line 4: Quiet parent folder path + Modified timestamp
-                    let meta_top = full_row_rc.bottom - dip(20, dpi);
-                    let meta_bot = full_row_rc.bottom - dip(4, dpi);
+                    let meta_top = full_row_rc.bottom - dip(23, dpi);
+                    let meta_bot = full_row_rc.bottom - dip(7, dpi);
                     let dt_w = dip(112, dpi);
                     let mut dt_rc = RECT {
                         left: (card_r - dt_w).max(card_l + dip(60, dpi)),
@@ -2572,6 +2617,26 @@ mod win_gui {
                     SelectObject(hdc, old_f);
                     return CDRF_SKIPDEFAULT as LRESULT;
                 }
+
+                // Stack Mode (Finder List View): alternating clean rows + Apple blue selection wash
+                let stack_bg = if selected {
+                    pal.row_selected_bg
+                } else if hovered {
+                    pal.surface_hover
+                } else if row % 2 == 1 {
+                    pal.surface_alt
+                } else {
+                    pal.surface
+                };
+                fill_solid(hdc, &full_row_rc, stack_bg);
+                draw_hairline(
+                    hdc,
+                    full_row_rc.left,
+                    full_row_rc.bottom - 1,
+                    full_row_rc.right,
+                    full_row_rc.bottom - 1,
+                    pal.row_divider,
+                );
 
                 // Compute exact column rectangles from column widths (immune to LVM_GETSUBITEMRECT quirks)
                 let mut col_rects = [RECT {
@@ -2964,6 +3029,8 @@ mod win_gui {
                     st.date_idx,
                     st.sort_idx,
                     st.preview_mode,
+                    st.current_has_visual,
+                    st.search_focused,
                     st.dpi,
                     hovered,
                     st.font_body,
@@ -2982,6 +3049,8 @@ mod win_gui {
             date_idx,
             sort_idx,
             preview_mode,
+            has_visual,
+            search_focused,
             dpi,
             hovered,
             font_body,
@@ -3001,79 +3070,112 @@ mod win_gui {
         let hdc = dis.hDC;
         let rc = dis.rcItem;
 
-        // 1. Architectural Underline Tabs (Category Tabs + Preview Reading Mode Tabs)
+        // 1. Apple Recessed Segmented Controls (NSSegmentedControl: Category Scope Bar & Preview Mode Bar)
         let is_cat_tab = (ID_TAB_ALL..=ID_TAB_ARCHIVE).contains(&id);
         let is_mode_tab = matches!(
             id,
             ID_BTN_MODE_FULL | ID_BTN_MODE_MATCHES | ID_BTN_MODE_VISUAL
         );
         if is_cat_tab || is_mode_tab {
-            let active = if is_cat_tab {
-                (id - ID_TAB_ALL) == active_tab
+            let (seg_idx, active_idx, seg_count) = if is_cat_tab {
+                (id - ID_TAB_ALL, active_tab, 5usize)
             } else {
-                matches!(
-                    (id, preview_mode),
-                    (ID_BTN_MODE_FULL, PreviewMode::FullText)
-                        | (ID_BTN_MODE_MATCHES, PreviewMode::MatchesSummary)
-                        | (ID_BTN_MODE_VISUAL, PreviewMode::VisualPage)
-                )
-            };
-            fill_solid(hdc, &rc, pal.chrome_bg);
-            draw_hairline(
-                hdc,
-                rc.left,
-                rc.bottom - 1,
-                rc.right,
-                rc.bottom - 1,
-                pal.hairline,
-            );
-
-            if hovered && !active {
-                let hrc = RECT {
-                    left: rc.left + dip(2, dpi),
-                    top: rc.top + dip(4, dpi),
-                    right: rc.right - dip(2, dpi),
-                    bottom: rc.bottom - dip(5, dpi),
+                let s_idx = match id {
+                    ID_BTN_MODE_FULL => 0usize,
+                    ID_BTN_MODE_MATCHES => 1usize,
+                    _ => 2usize,
                 };
-                if let Some(gp) = gdip_ptr {
-                    (*gp).round_rect(hdc, &hrc, dip(5, dpi) as f32, Some(pal.surface_hover), None);
-                } else {
-                    fill_solid(hdc, &hrc, pal.surface_hover);
-                }
-            }
+                let a_idx = match preview_mode {
+                    PreviewMode::FullText => 0usize,
+                    PreviewMode::MatchesSummary => 1usize,
+                    PreviewMode::VisualPage => 2usize,
+                };
+                (s_idx, a_idx, if has_visual { 3usize } else { 2usize })
+            };
+            let active = seg_idx == active_idx;
+
+            // Fill interior of the recessed Apple segmented track
+            fill_solid(hdc, &rc, pal.segment_track);
 
             if active {
-                let bar_h = dip(2, dpi).max(2);
-                let bar_rc = RECT {
-                    left: rc.left + dip(6, dpi),
-                    top: rc.bottom - bar_h,
-                    right: rc.right - dip(6, dpi),
-                    bottom: rc.bottom,
+                let cap_rc = RECT {
+                    left: rc.left + 1,
+                    top: rc.top + 1,
+                    right: rc.right - 1,
+                    bottom: rc.bottom - 1,
                 };
-                fill_solid(hdc, &bar_rc, pal.accent);
+                if let Some(gp) = gdip_ptr {
+                    // Subtle 1px elevation shadow beneath the floating white/dark capsule
+                    let sh_rc = RECT {
+                        left: cap_rc.left,
+                        top: cap_rc.top + 1,
+                        right: cap_rc.right,
+                        bottom: cap_rc.bottom + 1,
+                    };
+                    let sh_alpha = if pal.is_dark { 58 } else { 20 };
+                    (*gp).round_rect_alpha(
+                        hdc,
+                        &sh_rc,
+                        dip(6, dpi) as f32,
+                        Some((rgb(0, 0, 0), sh_alpha)),
+                        None,
+                    );
+                    (*gp).round_rect(
+                        hdc,
+                        &cap_rc,
+                        dip(6, dpi) as f32,
+                        Some(pal.segment_selected),
+                        Some((pal.segment_border, 1.0)),
+                    );
+                } else {
+                    fill_solid(hdc, &cap_rc, pal.segment_selected);
+                }
+            } else {
+                if hovered {
+                    let hrc = RECT {
+                        left: rc.left + dip(2, dpi),
+                        top: rc.top + dip(1, dpi),
+                        right: rc.right - dip(2, dpi),
+                        bottom: rc.bottom - dip(1, dpi),
+                    };
+                    if let Some(gp) = gdip_ptr {
+                        let tint = if pal.is_dark {
+                            (rgb(255, 255, 255), 14)
+                        } else {
+                            (rgb(0, 0, 0), 10)
+                        };
+                        (*gp).round_rect_alpha(hdc, &hrc, dip(5, dpi) as f32, Some(tint), None);
+                    }
+                }
+                // Classic macOS NSSegmentedControl vertical micro-divider between inactive neighbors
+                let show_div = seg_idx + 1 < seg_count && (seg_idx + 1) != active_idx;
+                if show_div {
+                    let dy = dip(6, dpi);
+                    draw_hairline(
+                        hdc,
+                        rc.right - 1,
+                        rc.top + dy,
+                        rc.right - 1,
+                        rc.bottom - dy,
+                        pal.border,
+                    );
+                }
             }
 
             let label = get_window_text(dis.hwndItem);
             let mut wide = to_wide(&label);
-            let mut trc = RECT {
-                left: rc.left,
-                top: rc.top,
-                right: rc.right,
-                bottom: rc.bottom - dip(2, dpi),
-            };
+            let mut trc = rc;
             let use_font = match (is_mode_tab, active) {
                 (true, true) => font_small_bold,
                 (true, false) => font_small,
-                (false, true) => font_bold,
-                (false, false) => font_body,
+                (false, true) => font_small_bold,
+                (false, false) => font_small,
             };
             let old_f = SelectObject(hdc, use_font as HGDIOBJ);
             SetBkMode(hdc, TRANSPARENT as i32);
             SetTextColor(
                 hdc,
-                if active {
-                    pal.accent
-                } else if hovered {
+                if active || hovered {
                     pal.ink_primary
                 } else {
                     pal.ink_secondary
@@ -3090,49 +3192,45 @@ mod win_gui {
             return;
         }
 
-        // 2. Inline Search Clear Button (x) inside Hero Search Bar
+        // 2. Inline Search Clear Button (x) inside Apple Capsule Search Field
         if id == ID_BTN_CLEAR {
-            fill_solid(hdc, &rc, pal.surface_elevated);
-            if hovered || pressed {
-                let crc = RECT {
-                    left: rc.left + dip(2, dpi),
-                    top: rc.top + dip(2, dpi),
-                    right: rc.right - dip(2, dpi),
-                    bottom: rc.bottom - dip(2, dpi),
+            let cap_bg = if search_focused {
+                pal.surface_elevated
+            } else {
+                pal.search_bg
+            };
+            fill_solid(hdc, &rc, cap_bg);
+            let crc = RECT {
+                left: rc.left + dip(3, dpi),
+                top: rc.top + dip(3, dpi),
+                right: rc.right - dip(3, dpi),
+                bottom: rc.bottom - dip(3, dpi),
+            };
+            if let Some(gp) = gdip_ptr {
+                let circle_clr = if pressed {
+                    pal.ink_secondary
+                } else if hovered {
+                    pal.ink_muted
+                } else {
+                    pal.border_hover
                 };
-                if let Some(gp) = gdip_ptr {
-                    (*gp).round_rect(
-                        hdc,
-                        &crc,
-                        dip(11, dpi) as f32,
-                        Some(if pressed {
-                            pal.surface_active
-                        } else {
-                            pal.surface_hover
-                        }),
-                        None,
-                    );
-                }
+                (*gp).round_rect(
+                    hdc,
+                    &crc,
+                    ((crc.bottom - crc.top) as f32) * 0.5,
+                    Some(circle_clr),
+                    None,
+                );
             }
             let cx = ((rc.left + rc.right) as f32) * 0.5;
             let cy = ((rc.top + rc.bottom) as f32) * 0.5;
             if let Some(gp) = gdip_ptr {
-                (*gp).draw_close_icon(
-                    hdc,
-                    cx,
-                    cy,
-                    dip(4, dpi) as f32,
-                    if hovered {
-                        pal.ink_primary
-                    } else {
-                        pal.ink_muted
-                    },
-                );
+                (*gp).draw_close_icon(hdc, cx, cy, dip(3, dpi) as f32 + 0.5, cap_bg);
             }
             return;
         }
 
-        // 3. Dossier Header & Mode Bar Actions (Open File / Reveal / Copy / Match Jump / Prev / Next / Page Prev / Page Next)
+        // 3. Unified Pure-Paper Reader Actions (Open File / Reveal / Copy / Match Nav / Page Nav)
         let is_dossier_action = matches!(id, ID_BTN_OPEN_FILE | ID_BTN_OPEN_DIR | ID_BTN_COPY_ALL);
         let is_ghost = is_dossier_action
             || matches!(
@@ -3144,39 +3242,15 @@ mod win_gui {
                     | ID_BTN_PAGE_NEXT
             );
         if is_ghost {
-            let bg_host = if is_dossier_action {
-                pal.surface
-            } else {
-                pal.chrome_bg
-            };
-            fill_solid(hdc, &rc, bg_host);
-            if id == ID_BTN_OPEN_FILE && !disabled {
-                let fill = if pressed {
-                    pal.surface_active
+            fill_solid(hdc, &rc, pal.surface);
+            if (id == ID_BTN_OPEN_FILE || id == ID_BTN_MATCH_LIST) && !disabled {
+                let fill = if pressed || hovered {
+                    pal.row_selected_bg
                 } else {
                     pal.accent_soft
                 };
-                let stroke = Some((if hovered { pal.accent } else { pal.border }, 1.0));
                 if let Some(gp) = gdip_ptr {
-                    (*gp).round_rect(hdc, &rc, dip(6, dpi) as f32, Some(fill), stroke);
-                } else {
-                    fill_solid(hdc, &rc, fill);
-                }
-            } else if id == ID_BTN_MATCH_LIST && !disabled {
-                let fill = if pressed {
-                    pal.surface_active
-                } else if hovered {
-                    pal.accent_soft
-                } else {
-                    pal.surface_elevated
-                };
-                let stroke = if hovered || pressed {
-                    Some((pal.accent, 1.0))
-                } else {
-                    Some((pal.hairline, 1.0))
-                };
-                if let Some(gp) = gdip_ptr {
-                    (*gp).round_rect(hdc, &rc, dip(5, dpi) as f32, Some(fill), stroke);
+                    (*gp).round_rect(hdc, &rc, dip(7, dpi) as f32, Some(fill), None);
                 } else {
                     fill_solid(hdc, &rc, fill);
                 }
@@ -3184,20 +3258,12 @@ mod win_gui {
                 let fill = if pressed {
                     pal.surface_active
                 } else if hovered {
-                    pal.surface_hover
+                    pal.pill_hover
                 } else {
-                    pal.surface
+                    pal.pill_bg
                 };
-                let stroke = Some((
-                    if hovered {
-                        pal.border_hover
-                    } else {
-                        pal.hairline
-                    },
-                    1.0,
-                ));
                 if let Some(gp) = gdip_ptr {
-                    (*gp).round_rect(hdc, &rc, dip(6, dpi) as f32, Some(fill), stroke);
+                    (*gp).round_rect(hdc, &rc, dip(7, dpi) as f32, Some(fill), None);
                 } else {
                     fill_solid(hdc, &rc, fill);
                 }
@@ -3205,10 +3271,10 @@ mod win_gui {
                 let fill = if pressed {
                     pal.surface_active
                 } else {
-                    pal.surface_hover
+                    pal.pill_bg
                 };
                 if let Some(gp) = gdip_ptr {
-                    (*gp).round_rect(hdc, &rc, dip(5, dpi) as f32, Some(fill), None);
+                    (*gp).round_rect(hdc, &rc, dip(6, dpi) as f32, Some(fill), None);
                 } else {
                     fill_solid(hdc, &rc, fill);
                 }
@@ -3216,7 +3282,7 @@ mod win_gui {
             let ink = if disabled {
                 pal.ink_disabled
             } else if id == ID_BTN_MATCH_LIST || id == ID_BTN_OPEN_FILE {
-                pal.accent
+                pal.accent_text
             } else if hovered {
                 pal.ink_primary
             } else {
@@ -3322,7 +3388,7 @@ mod win_gui {
             return;
         }
 
-        // 4. Filter Rail Compact Controls (Name-only toggle + Date/Sort dropdowns + Layout toggle)
+        // 4. Filter Rail Compact Apple Borderless Pills (Name-only toggle + Date/Sort pop-ups + Layout)
         let is_filter_ctrl = matches!(
             id,
             ID_CHK_NAME_ONLY | ID_BTN_DATE_MENU | ID_BTN_SORT_MENU | ID_BTN_LAYOUT
@@ -3334,30 +3400,22 @@ mod win_gui {
                 || (id == ID_BTN_SORT_MENU && sort_idx > 0);
 
             let (fill, stroke, ink) = if is_active {
-                (pal.accent_soft, Some((pal.accent, 1.0)), pal.accent)
+                (pal.accent_soft, None, pal.accent_text)
             } else if pressed {
-                (
-                    pal.surface_active,
-                    Some((pal.border_hover, 1.0)),
-                    pal.ink_primary,
-                )
+                (pal.surface_active, None, pal.ink_primary)
             } else if hovered {
-                (pal.surface_hover, Some((pal.border, 1.0)), pal.ink_primary)
+                (pal.pill_hover, None, pal.ink_primary)
             } else {
-                (
-                    pal.surface_elevated,
-                    Some((pal.hairline, 1.0)),
-                    pal.ink_secondary,
-                )
+                (pal.pill_bg, None, pal.ink_secondary)
             };
 
             if let Some(gp) = gdip_ptr {
-                (*gp).round_rect(hdc, &rc, dip(6, dpi) as f32, Some(fill), stroke);
+                (*gp).round_rect(hdc, &rc, dip(7, dpi) as f32, Some(fill), stroke);
             } else {
                 gdi_round_rect(
                     hdc,
                     &rc,
-                    dip(6, dpi),
+                    dip(7, dpi),
                     fill,
                     stroke.map(|s| s.0).unwrap_or(fill),
                 );
@@ -3423,6 +3481,7 @@ mod win_gui {
         );
         let is_danger_outline = id == ID_SET_BTN_RESET;
         let is_more = id == ID_BTN_MORE;
+        let is_toolbar_quiet = matches!(id, ID_BTN_SETTINGS | ID_BTN_MORE);
 
         let (fill, stroke, ink) = if id == ID_BTN_RESCAN && scanning {
             let f = if pressed || hovered {
@@ -3447,6 +3506,21 @@ mod win_gui {
                 pal.surface_elevated
             };
             (f, Some((pal.danger, 1.0)), pal.danger)
+        } else if is_toolbar_quiet {
+            // macOS borderless toolbar action pills (clean soft fill, elevated on hover)
+            let f = if pressed {
+                pal.surface_active
+            } else if hovered {
+                pal.pill_hover
+            } else {
+                pal.pill_bg
+            };
+            let st_ring = if focused {
+                Some((pal.accent, 1.5))
+            } else {
+                None
+            };
+            (f, st_ring, pal.ink_primary)
         } else {
             let f = if pressed {
                 pal.surface_active
@@ -3469,7 +3543,11 @@ mod win_gui {
             )
         };
 
-        let radius = dip(7, dpi) as f32;
+        let radius = if is_toolbar_quiet || id == ID_BTN_RESCAN {
+            dip(8, dpi) as f32
+        } else {
+            dip(7, dpi) as f32
+        };
         if let Some(gp) = gdip_ptr {
             (*gp).round_rect(hdc, &rc, radius, Some(fill), stroke);
         } else {
@@ -3541,9 +3619,9 @@ mod win_gui {
             let mut moves = Vec::with_capacity(20);
             let mut shows = Vec::with_capacity(6);
 
-            // 1. Top Command Band
+            // 1. Top Command Band (macOS Finder / Spotlight Capsule Toolbar)
             let cmd_top = dip(12, d);
-            let search_h = dip(42, d);
+            let search_h = dip(38, d);
             let cmd_bottom = cmd_top + search_h + dip(10, d);
             st.rc_command_band = RECT {
                 left: 0,
@@ -3552,9 +3630,9 @@ mod win_gui {
                 bottom: cmd_bottom,
             };
 
-            let b_sync = dip(92, d);
-            let b_set = dip(88, d);
-            let b_more = dip(40, d);
+            let b_sync = dip(88, d);
+            let b_set = dip(84, d);
+            let b_more = dip(38, d);
             let right_total = b_sync + b_set + b_more + gap * 3;
             let search_w = (w - m * 2 - right_total).max(260);
 
@@ -3566,28 +3644,30 @@ mod win_gui {
             };
 
             let has_query = !get_window_text(st.hwnd_search).is_empty();
-            let clear_sz = dip(24, d);
-            let clear_x = st.rc_search_box.right - clear_sz - dip(9, d);
+            let clear_sz = dip(22, d);
+            let clear_x = st.rc_search_box.right - clear_sz - dip(10, d);
             let clear_y = cmd_top + (search_h - clear_sz) / 2;
             moves.push((st.hwnd_btn_clear, clear_x, clear_y, clear_sz, clear_sz));
             shows.push((st.hwnd_btn_clear, if has_query { SW_SHOW } else { SW_HIDE }));
 
             let edit_left = st.rc_search_box.left + dip(38, d);
-            let edit_right_pad = if has_query { dip(142, d) } else { dip(14, d) };
+            let edit_right_pad = if has_query { dip(146, d) } else { dip(18, d) };
             let edit_w = (st.rc_search_box.right - edit_left - edit_right_pad).max(120);
-            let edit_h = dip(24, d);
+            let edit_h = dip(22, d);
             let edit_y = cmd_top + (search_h - edit_h) / 2 + dip(1, d);
             moves.push((st.hwnd_search, edit_left, edit_y, edit_w, edit_h));
 
             let mut bx = st.rc_search_box.right + gap;
-            moves.push((st.hwnd_btn_rescan, bx, cmd_top + 1, b_sync, search_h - 2));
+            let tb_h = dip(34, d);
+            let tb_y = cmd_top + (search_h - tb_h) / 2;
+            moves.push((st.hwnd_btn_rescan, bx, tb_y, b_sync, tb_h));
             bx += b_sync + gap;
-            moves.push((st.hwnd_btn_settings, bx, cmd_top + 1, b_set, search_h - 2));
+            moves.push((st.hwnd_btn_settings, bx, tb_y, b_set, tb_h));
             bx += b_set + gap;
-            moves.push((st.hwnd_btn_more, bx, cmd_top + 1, b_more, search_h - 2));
+            moves.push((st.hwnd_btn_more, bx, tb_y, b_more, tb_h));
 
-            // 2. Architectural Underline Filter Rail
-            let rail_h = dip(38, d);
+            // 2. macOS Recessed Scope Bar (NSSegmentedControl + Borderless Filter Pills)
+            let rail_h = dip(42, d);
             let rail_top = cmd_bottom;
             let rail_bottom = rail_top + rail_h;
             st.rc_filter_rail = RECT {
@@ -3598,21 +3678,26 @@ mod win_gui {
             };
 
             let tab_w = if st.lang.is_en() {
-                [dip(46, d), dip(88, d), dip(94, d), dip(66, d), dip(76, d)]
+                [dip(48, d), dip(84, d), dip(88, d), dip(64, d), dip(72, d)]
             } else {
-                [dip(52, d), dip(76, d), dip(64, d), dip(52, d), dip(64, d)]
+                [dip(52, d), dip(72, d), dip(62, d), dip(52, d), dip(62, d)]
             };
-            let mut tx = m - dip(4, d);
+            let track_pad = dip(3, d);
+            let seg_h = dip(26, d);
+            let track_h = seg_h + track_pad * 2;
+            let track_y = rail_top + (rail_h - track_h) / 2 - dip(1, d);
+            let seg_y = track_y + track_pad;
+            let mut tx = m + track_pad;
             for (idx, tw) in tab_w.iter().enumerate() {
-                moves.push((
-                    st.hwnd_tabs[idx],
-                    tx,
-                    rail_top + dip(2, d),
-                    *tw,
-                    rail_h - dip(2, d),
-                ));
-                tx += *tw + dip(4, d);
+                moves.push((st.hwnd_tabs[idx], tx, seg_y, *tw, seg_h));
+                tx += *tw;
             }
+            st.rc_cat_track = RECT {
+                left: m,
+                top: track_y,
+                right: tx + track_pad,
+                bottom: track_y + track_h,
+            };
 
             let ctrl_h = dip(28, d);
             let ctrl_y = rail_top + (rail_h - ctrl_h) / 2 - dip(1, d);
@@ -3629,17 +3714,21 @@ mod win_gui {
             moves.push((st.hwnd_btn_sort, rx_sort, ctrl_y, w_sort, ctrl_h));
             moves.push((st.hwnd_btn_layout, rx_layout, ctrl_y, w_layout, ctrl_h));
 
-            // 3. Master-Detail Workspace (Left-Right Split default, or Top-Bottom Stack)
+            // 3. Master-Detail Workspace (Left-Right Split with 1px macOS thin divider, or Stack)
             let footer_h = dip(28, d);
-            let dossier_h = dip(58, d);
-            let mode_bar_h = dip(36, d);
-            let split_band = dip(6, d);
+            let dossier_h = dip(60, d);
+            let mode_bar_h = dip(42, d);
+            let side_mode = st.side_by_side && w >= dip(760, d);
+            let split_band = if side_mode {
+                dip(1, d).max(1)
+            } else {
+                dip(6, d)
+            };
             st.footer_y = h - footer_h;
 
             let workspace_top = rail_bottom;
             let workspace_h = (st.footer_y - workspace_top).max(180);
             let has_hits = !st.hits.is_empty();
-            let side_mode = st.side_by_side && w >= dip(760, d);
 
             let (list_cols, preview_left, preview_right, preview_stage_top) = if !has_hits {
                 // Full-bleed clean Empty State Canvas when hits is empty
@@ -3651,6 +3740,7 @@ mod win_gui {
                 };
                 st.rc_dossier_header = zeroed();
                 st.rc_inspector_bar = zeroed();
+                st.rc_mode_track = zeroed();
                 st.rc_preview_area = zeroed();
                 st.rc_thumb_area = zeroed();
                 st.splitter_x = -100;
@@ -3780,51 +3870,43 @@ mod win_gui {
                 };
 
                 let mpad = dip(16, d);
-                let wm_full = dip(74, d);
+                let wm_full = dip(72, d);
                 let wm_matches = if st.lang.is_en() {
-                    dip(102, d)
+                    dip(100, d)
                 } else {
-                    dip(96, d)
+                    dip(94, d)
                 };
                 let wm_visual = if st.lang.is_en() {
-                    dip(82, d)
+                    dip(80, d)
                 } else {
-                    dip(74, d)
+                    dip(72, d)
                 };
-                let mut mx = preview_left + mpad - dip(4, d);
-                moves.push((
-                    st.hwnd_btn_mode_full,
-                    mx,
-                    mode_top + 1,
-                    wm_full,
-                    mode_bar_h - 1,
-                ));
+                let m_pad = dip(3, d);
+                let m_seg_h = dip(24, d);
+                let m_track_h = m_seg_h + m_pad * 2;
+                let m_track_y = mode_top + (mode_bar_h - m_track_h) / 2;
+                let m_seg_y = m_track_y + m_pad;
+                let mut mx = preview_left + mpad + m_pad;
+                moves.push((st.hwnd_btn_mode_full, mx, m_seg_y, wm_full, m_seg_h));
                 shows.push((st.hwnd_btn_mode_full, SW_SHOW));
-                mx += wm_full + dip(4, d);
-                moves.push((
-                    st.hwnd_btn_mode_matches,
-                    mx,
-                    mode_top + 1,
-                    wm_matches,
-                    mode_bar_h - 1,
-                ));
+                mx += wm_full;
+                moves.push((st.hwnd_btn_mode_matches, mx, m_seg_y, wm_matches, m_seg_h));
                 shows.push((st.hwnd_btn_mode_matches, SW_SHOW));
-                mx += wm_matches + dip(4, d);
-                moves.push((
-                    st.hwnd_btn_mode_visual,
-                    mx,
-                    mode_top + 1,
-                    wm_visual,
-                    mode_bar_h - 1,
-                ));
-                shows.push((
-                    st.hwnd_btn_mode_visual,
-                    if st.current_has_visual {
-                        SW_SHOW
-                    } else {
-                        SW_HIDE
-                    },
-                ));
+                mx += wm_matches;
+                if st.current_has_visual {
+                    moves.push((st.hwnd_btn_mode_visual, mx, m_seg_y, wm_visual, m_seg_h));
+                    shows.push((st.hwnd_btn_mode_visual, SW_SHOW));
+                    mx += wm_visual;
+                } else {
+                    moves.push((st.hwnd_btn_mode_visual, mx, m_seg_y, wm_visual, m_seg_h));
+                    shows.push((st.hwnd_btn_mode_visual, SW_HIDE));
+                }
+                st.rc_mode_track = RECT {
+                    left: preview_left + mpad,
+                    top: m_track_y,
+                    right: mx + m_pad,
+                    bottom: m_track_y + m_track_h,
+                };
 
                 // Right side of Mode Bar: Match nav (in text modes) OR Page nav (in visual PDF mode)
                 let nav_h = dip(26, d);
@@ -3946,27 +4028,52 @@ mod win_gui {
             // 1. Base chrome fill
             fill_solid(hdc, &client_rc, pal.chrome_bg);
 
-            // 2. Hero Search Bar ("The Sift Bar") — the singular elevated focal surface
-            let s_stroke = if st.search_focused {
-                (pal.accent, 2.0)
+            // 2. Apple Spotlight / Finder Capsule Search Field
+            let search_radius = ((st.rc_search_box.bottom - st.rc_search_box.top) as f32) * 0.5;
+            let search_fill = if st.search_focused {
+                pal.surface_elevated
             } else {
-                (pal.border, 1.0)
+                pal.search_bg
             };
             if let Some(gp) = gdip {
-                gp.round_rect(
-                    hdc,
-                    &st.rc_search_box,
-                    dip(8, d) as f32,
-                    Some(pal.surface_elevated),
-                    Some(s_stroke),
-                );
-                let lx = (st.rc_search_box.left + dip(20, d)) as f32;
+                if st.search_focused {
+                    // Subtle elevation drop shadow + crisp 2px Apple Blue focus ring
+                    let sh_rc = RECT {
+                        left: st.rc_search_box.left,
+                        top: st.rc_search_box.top + 1,
+                        right: st.rc_search_box.right,
+                        bottom: st.rc_search_box.bottom + 2,
+                    };
+                    gp.round_rect_alpha(
+                        hdc,
+                        &sh_rc,
+                        search_radius,
+                        Some((rgb(0, 0, 0), if pal.is_dark { 50 } else { 14 })),
+                        None,
+                    );
+                    gp.round_rect(
+                        hdc,
+                        &st.rc_search_box,
+                        search_radius,
+                        Some(search_fill),
+                        Some((pal.accent, 2.0)),
+                    );
+                } else {
+                    gp.round_rect(
+                        hdc,
+                        &st.rc_search_box,
+                        search_radius,
+                        Some(search_fill),
+                        Some((pal.hairline, 1.0)),
+                    );
+                }
+                let lx = (st.rc_search_box.left + dip(19, d)) as f32;
                 let ly = ((st.rc_search_box.top + st.rc_search_box.bottom) as f32) * 0.5;
                 gp.draw_search_icon(
                     hdc,
                     lx,
                     ly,
-                    dip(15, d) as f32,
+                    dip(14, d) as f32,
                     if st.search_focused {
                         pal.accent
                     } else {
@@ -3977,9 +4084,13 @@ mod win_gui {
                 gdi_round_rect(
                     hdc,
                     &st.rc_search_box,
-                    dip(8, d),
-                    pal.surface_elevated,
-                    s_stroke.0,
+                    dip(18, d),
+                    search_fill,
+                    if st.search_focused {
+                        pal.accent
+                    } else {
+                        pal.hairline
+                    },
                 );
             }
 
@@ -4011,7 +4122,20 @@ mod win_gui {
                 SelectObject(hdc, old_f);
             }
 
-            // 3. Filter Rail bottom hairline
+            // 3. Recessed Apple Segmented Scope Track + Filter Rail bottom hairline
+            if st.rc_cat_track.right > st.rc_cat_track.left {
+                if let Some(gp) = gdip {
+                    gp.round_rect(
+                        hdc,
+                        &st.rc_cat_track,
+                        dip(8, d) as f32,
+                        Some(pal.segment_track),
+                        None,
+                    );
+                } else {
+                    fill_solid(hdc, &st.rc_cat_track, pal.segment_track);
+                }
+            }
             draw_hairline(
                 hdc,
                 0,
@@ -4030,6 +4154,7 @@ mod win_gui {
                 let emblem_y = mid_y - dip(if !has_q && st.roots_count == 0 { 44 } else { 26 }, d) as f32;
 
                 if let Some(gp) = gdip {
+                    gp.fill_dot(hdc, cx, emblem_y, dip(36, d) as f32, pal.chrome_bg);
                     gp.draw_empty_emblem(
                         hdc,
                         cx,
@@ -4143,47 +4268,31 @@ mod win_gui {
                 SelectObject(hdc, old_f);
             }
 
-            // 5. Precision Resizable Splitter (Vertical in Side-by-Side, Horizontal in Stack)
+            // 5. macOS Thin 1px Split View Divider (brightens cleanly on hover/drag)
             let grip_clr = if st.dragging_splitter || st.splitter_hovered {
                 pal.accent
             } else {
-                pal.border
+                pal.hairline
             };
             if !st.hits.is_empty() && st.splitter_x > 0 {
-                let split_rc = RECT {
-                    left: st.splitter_x,
-                    top: st.rc_filter_rail.bottom,
-                    right: st.rc_dossier_header.left,
-                    bottom: st.footer_y,
-                };
-                fill_solid(hdc, &split_rc, pal.chrome_bg);
                 draw_hairline(
                     hdc,
-                    split_rc.left,
-                    split_rc.top,
-                    split_rc.left,
-                    split_rc.bottom,
-                    pal.hairline,
+                    st.splitter_x,
+                    st.rc_filter_rail.bottom,
+                    st.splitter_x,
+                    st.footer_y,
+                    grip_clr,
                 );
-                draw_hairline(
-                    hdc,
-                    split_rc.right - 1,
-                    split_rc.top,
-                    split_rc.right - 1,
-                    split_rc.bottom,
-                    pal.hairline,
-                );
-                let grip_w = dip(2, d).max(2);
-                let grip_h = dip(38, d);
-                let gx = split_rc.left + (split_rc.right - split_rc.left - grip_w) / 2;
-                let gy = (split_rc.top + split_rc.bottom - grip_h) / 2;
-                let grip_rc = RECT {
-                    left: gx,
-                    top: gy,
-                    right: gx + grip_w,
-                    bottom: gy + grip_h,
-                };
-                fill_solid(hdc, &grip_rc, grip_clr);
+                if st.dragging_splitter || st.splitter_hovered {
+                    draw_hairline(
+                        hdc,
+                        st.splitter_x + 1,
+                        st.rc_filter_rail.bottom,
+                        st.splitter_x + 1,
+                        st.footer_y,
+                        pal.accent,
+                    );
+                }
             } else if !st.hits.is_empty() && st.splitter_y > 0 {
                 let split_rc = RECT {
                     left: 0,
@@ -4216,7 +4325,6 @@ mod win_gui {
             if !st.hits.is_empty() && st.rc_dossier_header.right > st.rc_dossier_header.left {
                 let dh = st.rc_dossier_header;
                 fill_solid(hdc, &dh, pal.surface);
-                draw_hairline(hdc, dh.left, dh.bottom - 1, dh.right, dh.bottom - 1, pal.hairline);
 
                 let pad = dip(16, d);
                 let mut tx = dh.left + pad;
@@ -4307,10 +4415,30 @@ mod win_gui {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX,
                 );
 
-                // Reading Mode Bar background + bottom hairline
+                // Unified Pure-Paper Reading Mode Bar + Recessed Apple Segmented Track
                 let mb = st.rc_inspector_bar;
-                fill_solid(hdc, &mb, pal.chrome_bg);
-                draw_hairline(hdc, mb.left, mb.bottom - 1, mb.right, mb.bottom - 1, pal.hairline);
+                fill_solid(hdc, &mb, pal.surface);
+                if st.rc_mode_track.right > st.rc_mode_track.left {
+                    if let Some(gp) = gdip {
+                        gp.round_rect(
+                            hdc,
+                            &st.rc_mode_track,
+                            dip(8, d) as f32,
+                            Some(pal.segment_track),
+                            None,
+                        );
+                    } else {
+                        fill_solid(hdc, &st.rc_mode_track, pal.segment_track);
+                    }
+                }
+                draw_hairline(
+                    hdc,
+                    mb.left + dip(16, d),
+                    mb.bottom - 1,
+                    (mb.right - dip(16, d)).max(mb.left + dip(20, d)),
+                    mb.bottom - 1,
+                    pal.hairline,
+                );
 
                 // Draw PDF page indicator between Prev/Next buttons when in Visual Page mode
                 if st.preview_mode == PreviewMode::VisualPage
@@ -4868,8 +4996,15 @@ mod win_gui {
         allow_dark_window(h_preview, dark);
         apply_uxtheme(h_preview, explorer_theme);
 
-        SendMessageW(h_list, LVM_SETBKCOLOR, 0, pal.surface as isize);
-        SendMessageW(h_list, LVM_SETTEXTBKCOLOR, 0, pal.surface as isize);
+        let side_by_side =
+            STATE.with(|c| c.borrow().as_ref().map(|s| s.side_by_side).unwrap_or(true));
+        let list_bg = if side_by_side {
+            pal.sidebar_bg
+        } else {
+            pal.surface
+        };
+        SendMessageW(h_list, LVM_SETBKCOLOR, 0, list_bg as isize);
+        SendMessageW(h_list, LVM_SETTEXTBKCOLOR, 0, list_bg as isize);
         SendMessageW(h_list, LVM_SETTEXTCOLOR, 0, pal.ink_primary as isize);
         if rich_edit_loaded {
             apply_richedit_reader_style(h_preview, pal, false);
@@ -4887,7 +5022,12 @@ mod win_gui {
         }
         InvalidateRect(h_list, null(), 1);
         InvalidateRect(h_preview, null(), 1);
-        InvalidateRect(hwnd, null(), 1);
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
     }
 
     unsafe fn set_column_title(hwnd_list: HWND, idx: i32, title: &str) {
@@ -5238,7 +5378,16 @@ mod win_gui {
             style &= !LVS_NOCOLUMNHEADER;
         }
         SetWindowLongPtrW(hl, GWL_STYLE, style as isize);
-        set_listview_row_height(hl, dip(if side { 88 } else { 34 }, dpi));
+        set_listview_row_height(hl, dip(if side { 92 } else { 34 }, dpi));
+        let dark_now = STATE.with(|c| c.borrow().as_ref().map(|s| s.dark_mode).unwrap_or(false));
+        let pal_now = palette(dark_now);
+        let list_bg = if side {
+            pal_now.sidebar_bg
+        } else {
+            pal_now.surface
+        };
+        SendMessageW(hl, LVM_SETBKCOLOR, 0, list_bg as isize);
+        SendMessageW(hl, LVM_SETTEXTBKCOLOR, 0, list_bg as isize);
         set_window_text(
             h_btn,
             match (en, side) {
@@ -10333,16 +10482,26 @@ mod win_gui {
                 1
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let ctrl = lparam as HWND;
                 let info = STATE.with(|c| {
                     c.try_borrow().ok().and_then(|b| {
-                        b.as_ref()
-                            .map(|st| (palette(st.dark_mode), st.brushes.surface_elevated))
+                        let st = b.as_ref()?;
+                        let pal = palette(st.dark_mode);
+                        if ctrl == st.hwnd_search && !st.search_focused {
+                            Some((pal.ink_primary, pal.search_bg, st.brushes.search_rest))
+                        } else {
+                            Some((
+                                pal.ink_primary,
+                                pal.surface_elevated,
+                                st.brushes.surface_elevated,
+                            ))
+                        }
                     })
                 });
-                if let Some((pal, brush)) = info {
+                if let Some((fg, bg, brush)) = info {
                     let hdc = wparam as HDC;
-                    SetTextColor(hdc, pal.ink_primary);
-                    SetBkColor(hdc, pal.surface_elevated);
+                    SetTextColor(hdc, fg);
+                    SetBkColor(hdc, bg);
                     brush as LRESULT
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
