@@ -5,6 +5,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.1] — 2026-12-24 (Privacy-First Native Auto-Updater)
+
+### Added
+- **Zero-Bloat Native Auto-Updater (`src/updater.rs`, `src/bin/wispseek-gui/update_ui.rs`)**:
+  - Uses Windows native `WinHTTP` (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`) to automatically inherit system proxy/PAC/TLS settings with near-zero binary overhead (~42 KB CLI).
+  - **Strict Security**: enforces HTTPS-only + GitHub host allowlist (`api.github.com`, `github.com`, `*.githubusercontent.com`) across the initial request and every manual redirect hop, plus mandatory pure-Rust FIPS 180-4 SHA-256 verification against `SHA256SUMS.txt` before applying any package.
+  - **Edition-Aware Seamless Upgrade**: auto-detects Installed/Portable & Full/Lite builds so Full (PDFium) users never downgrade to Lite. Installed builds run UAC-free silent Inno Setup upgrade with automatic relaunch (`/WISPSEEK_AUTOUPDATE=1`); Portable builds perform path-traversal-checked ZIP extraction and `.old` atomic binary swap with automatic rollback and `--cleanup-old` startup cleanup.
+  - **Privacy-First UX**: opt-in background startup check (`update.auto_check`, **OFF by default**, 24-hour throttle, zero telemetry); non-intrusive clickable footer badge (`↑ 新版本 vX.Y.Z`); manual check entries in `...` menu, tray menu, Settings footer, and CLI (`wispseek update [--check] [--json]`); dedicated native Update Dialog with release notes, live download progress/cancel, skip-version, and GitHub browser fallback.
+
+---
+
 ## [0.3.0] — 2026-12-23 (Preview Reading Polish, Chinese Precision & Persistent Local Vector Hybrid Search, Quick Launcher & File Dialog Sync)
 
 ### Added
