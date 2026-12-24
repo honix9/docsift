@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.2] — 2026-12-24 (Apple HIG macOS Finder & Notes Workbench Redesign)
+
+### Changed
+- **Apple HIG Visual Redesign (`theme.rs`, `gfx.rs`, `main.rs`)**:
+  - **Semantic Light & Dark Palettes (WCAG AA >= 4.5:1)**: `#F5F5F7` soft macOS sidebar/toolbar + `#FFFFFF` pure archival reading sheet + `#007AFF`/`#0071EC` Apple System Blue in Light Mode; `#1C1C1E` elevated sidebar/chrome + `#141416` calm dark paper + `#0A84FF`/`#0974DF` Dark System Blue in Dark Mode.
+  - **Full-Pill Spotlight Search Capsule & Borderless Toolbar**: recessed `#E9E9EE` resting search capsule elevating to pure `#FFFFFF` with soft drop shadow and crisp `2px` Apple Blue focus ring when active; borderless quiet toolbar pills (`索引目录`, `...`, and right-side filters).
+  - **Authentic Apple Recessed Segmented Controls (`NSSegmentedControl`)**: both Category Scope Bar (`全部 / 办公文档 / 纯文本 / 图片 / 压缩包`) and Preview Mode Bar (`全文预览 / 命中汇总 / 原页预览`) upgraded from underline tabs to recessed tracks (`#E5E5EA` / `#2C2C2E`) with floating shadow-lifted active capsules and vertical micro-dividers.
+  - **Finder / Notes Inset Rounded Result Cards & 1px Thin Split Divider**: left results list moves onto calm sidebar tone with `8px`-inset `10px`-radius soft-blue selection pills and inset hairline separators; vertical split divider refined to Apple HIG 1px thin style with full invisible drag hit-target; unified pure-paper right reading pane.
+  - **Instant Child Repaint on Theme Toggle**: `apply_theme` invokes `RedrawWindow(..., RDW_ALLCHILDREN | RDW_UPDATENOW)` so all owner-drawn controls repaint synchronously when switching Light/Dark appearance.
+
+---
+
 ## [0.3.1] — 2026-12-24 (Privacy-First Native Auto-Updater)
 
 ### Added
