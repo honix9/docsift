@@ -13,6 +13,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use windows_sys::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -33,13 +34,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClassNameW,
     GetClientRect, GetCursorPos, GetDlgItem, GetForegroundWindow, GetWindowTextLengthW,
-    GetWindowTextW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_WNDPROC,
-    IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_PAINT, WM_SETFONT, WM_SETTEXT, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_WNDPROC, IDC_ARROW,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETFONT, WM_SETTEXT, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use wispseek::index::{SearchFilter, SearchHit, SortOrder, Store};
 use wispseek::query::compile_query;
@@ -48,7 +49,7 @@ use crate::gfx::Gdip;
 use crate::theme::{file_badge, palette, Palette};
 
 const ID_QL_EDIT: usize = 9001;
-const TIMER_QL_DEBOUNCE: usize = 9002;
+const WM_QL_SEARCH_READY: u32 = 0x8000 + 112;
 const EM_SETCUEBANNER_VAL: u32 = 0x1501;
 const EM_SETSEL_VAL: u32 = 0x00B1;
 const WA_INACTIVE: usize = 0;
@@ -77,11 +78,21 @@ pub struct LauncherAction {
     pub reveal_in_explorer: bool,
 }
 
+struct QlSearchResult {
+    generation: u64,
+    query: String,
+    hits: Vec<SearchHit>,
+    total: usize,
+    highlight_terms: Vec<String>,
+    elapsed_ms: f64,
+}
+
 struct QuickLauncherState {
     hwnd: HWND,
     hwnd_main: HWND,
     hwnd_edit: HWND,
     store: Arc<Mutex<Store>>,
+    db_path: String,
     dark_mode: bool,
     en: bool,
     dpi: i32,
@@ -91,6 +102,11 @@ struct QuickLauncherState {
     hovered: i32,
     total_hits: usize,
     last_ms: f64,
+    last_searched_query: String,
+    has_searched: bool,
+    searching: bool,
+    search_gen: u64,
+    pending_search: Arc<Mutex<Option<QlSearchResult>>>,
     dialog_target: Option<FileDialogTarget>,
     bg_brush: HBRUSH,
     font_search: HFONT,
@@ -340,9 +356,9 @@ pub unsafe fn sync_appearance(dark_mode: bool, en: bool) {
         st.bg_brush = CreateSolidBrush(pal.surface_elevated);
         apply_win11_rounded(st.hwnd, dark_mode);
         let cue = to_wide(if en {
-            "Quick seek... Enter open · Tab full workbench · Esc hide"
+            "Type & press Enter to search · Enter again to open · Tab workbench · Esc hide"
         } else {
-            "轻觅极速搜索 · Enter 直开 · Tab 展开完整工作台 · Esc 隐藏"
+            "输入关键词按 Enter 搜索 · 再按 Enter 直开 · Tab 展开工作台 · Esc 隐藏"
         });
         SendMessageW(st.hwnd_edit, EM_SETCUEBANNER_VAL, 1, cue.as_ptr() as isize);
         InvalidateRect(st.hwnd, null(), 1);
@@ -474,9 +490,9 @@ unsafe fn ensure_created(
     );
     SendMessageW(hwnd_edit, WM_SETFONT, font_search as usize, 1);
     let cue = to_wide(if en {
-        "Quick seek... Enter open · Tab full workbench · Esc hide"
+        "Type & press Enter to search · Enter again to open · Tab workbench · Esc hide"
     } else {
-        "轻觅极速搜索 · Enter 直开 · Tab 展开完整工作台 · Esc 隐藏"
+        "输入关键词按 Enter 搜索 · 再按 Enter 直开 · Tab 展开工作台 · Esc 隐藏"
     });
     SendMessageW(hwnd_edit, EM_SETCUEBANNER_VAL, 1, cue.as_ptr() as isize);
 
@@ -487,12 +503,19 @@ unsafe fn ensure_created(
     );
     ORIG_QL_EDIT_PROC.store(prev as usize, Ordering::Relaxed);
 
+    let db_path = store
+        .lock()
+        .ok()
+        .map(|g| g.db_path().to_string())
+        .unwrap_or_default();
+
     QL_STATE.with(|c| {
         *c.borrow_mut() = Some(QuickLauncherState {
             hwnd,
             hwnd_main,
             hwnd_edit,
             store,
+            db_path,
             dark_mode,
             en,
             dpi,
@@ -502,6 +525,11 @@ unsafe fn ensure_created(
             hovered: -1,
             total_hits: 0,
             last_ms: 0.0,
+            last_searched_query: String::new(),
+            has_searched: false,
+            searching: false,
+            search_gen: 0,
+            pending_search: Arc::new(Mutex::new(None)),
             dialog_target: None,
             bg_brush: CreateSolidBrush(pal.surface_elevated),
             font_search,
@@ -516,24 +544,36 @@ unsafe fn ensure_created(
     });
 }
 
-fn calc_window_height(dpi: i32, hit_count: usize, has_dialog_banner: bool) -> i32 {
+fn calc_window_height(
+    dpi: i32,
+    hit_count: usize,
+    has_dialog_banner: bool,
+    show_status_row: bool,
+) -> i32 {
     let header = dip(64, dpi);
     let banner = if has_dialog_banner { dip(30, dpi) } else { 0 };
-    if hit_count == 0 {
-        header + banner
-    } else {
+    if hit_count > 0 {
         let rows = (hit_count.min(MAX_QL_HITS) as i32) * dip(54, dpi);
         let footer = dip(34, dpi);
         header + banner + rows + footer + dip(8, dpi)
+    } else if show_status_row {
+        header + banner + dip(44, dpi)
+    } else {
+        header + banner
     }
 }
 
 unsafe fn reposition_and_resize(hwnd: HWND, dpi: i32, hit_count: usize) {
-    let has_dialog = QL_STATE.with(|c| {
+    let (has_dialog, show_status_row) = QL_STATE.with(|c| {
         c.borrow()
             .as_ref()
-            .map(|s| s.dialog_target.is_some())
-            .unwrap_or(false)
+            .map(|s| {
+                (
+                    s.dialog_target.is_some(),
+                    s.hits.is_empty() && (s.searching || s.has_searched),
+                )
+            })
+            .unwrap_or((false, false))
     });
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
@@ -551,7 +591,7 @@ unsafe fn reposition_and_resize(hwnd: HWND, dpi: i32, hit_count: usize) {
         }
     };
     let w = dip(680, dpi).min((work.right - work.left) - dip(40, dpi));
-    let h = calc_window_height(dpi, hit_count, has_dialog);
+    let h = calc_window_height(dpi, hit_count, has_dialog, show_status_row);
     let x = work.left + ((work.right - work.left) - w) / 2;
     let y = work.top + ((work.bottom - work.top) * 20 / 100).max(dip(48, dpi));
     SetWindowPos(
@@ -585,70 +625,128 @@ unsafe fn reposition_and_resize(hwnd: HWND, dpi: i32, hit_count: usize) {
     });
 }
 
-unsafe fn run_quick_search() {
-    let snap = QL_STATE.with(|c| {
-        let b = c.borrow();
-        let st = b.as_ref()?;
+unsafe fn run_quick_search_async() {
+    let job = QL_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let st = b.as_mut()?;
+        let query = read_window_text(st.hwnd_edit);
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            st.search_gen = st.search_gen.wrapping_add(1);
+            st.searching = false;
+            st.has_searched = false;
+            st.last_searched_query.clear();
+            st.hits.clear();
+            st.highlight_terms.clear();
+            st.selected = 0;
+            st.total_hits = 0;
+            st.last_ms = 0.0;
+            return Some((st.hwnd, st.dpi, None));
+        }
+
+        st.search_gen = st.search_gen.wrapping_add(1);
+        let gen = st.search_gen;
+        st.searching = true;
+        st.has_searched = true;
+        st.last_searched_query = trimmed.clone();
+        let cur_hit_cnt = st.hits.len();
         Some((
             st.hwnd,
-            read_window_text(st.hwnd_edit),
-            Arc::clone(&st.store),
             st.dpi,
+            Some((
+                gen,
+                trimmed,
+                st.db_path.clone(),
+                Arc::clone(&st.store),
+                Arc::clone(&st.pending_search),
+                cur_hit_cnt,
+            )),
         ))
     });
-    let Some((hwnd, query, store, dpi)) = snap else {
+
+    let Some((hwnd, dpi, payload)) = job else {
         return;
     };
 
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        QL_STATE.with(|c| {
-            if let Some(st) = c.borrow_mut().as_mut() {
-                st.hits.clear();
-                st.highlight_terms.clear();
-                st.selected = 0;
-                st.total_hits = 0;
-                st.last_ms = 0.0;
-            }
-        });
+    let Some((gen, trimmed, db_path, store_fallback, pending_slot, cur_hit_cnt)) = payload else {
         reposition_and_resize(hwnd, dpi, 0);
         InvalidateRect(hwnd, null(), 0);
         return;
-    }
-
-    let t0 = std::time::Instant::now();
-    let filter = SearchFilter {
-        sort_by: SortOrder::Relevance,
-        skip_vector_recall: true,
-        ..SearchFilter::default()
     };
-    let hl_terms = compile_query(trimmed)
-        .map(|c| c.highlight_terms)
-        .unwrap_or_default();
-    let res = store
-        .lock()
-        .ok()
-        .and_then(|g| g.search_filtered(trimmed, MAX_QL_HITS, 0, &filter).ok());
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let hit_cnt = res.as_ref().map(|r| r.hits.len()).unwrap_or(0);
-    QL_STATE.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            if let Some(r) = res {
-                st.hits = r.hits;
-                st.total_hits = r.total;
-            } else {
-                st.hits.clear();
-                st.total_hits = 0;
-            }
-            st.highlight_terms = hl_terms;
-            st.selected = 0;
-            st.hovered = -1;
-            st.last_ms = elapsed_ms;
-        }
-    });
-    reposition_and_resize(hwnd, dpi, hit_cnt);
+    reposition_and_resize(hwnd, dpi, cur_hit_cnt);
     InvalidateRect(hwnd, null(), 0);
+
+    let hwnd_raw = hwnd as isize;
+    thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let filter = SearchFilter {
+            sort_by: SortOrder::Relevance,
+            skip_vector_recall: true,
+            skip_heavy_snippets: true,
+            ..SearchFilter::default()
+        };
+        let hl_terms = compile_query(&trimmed)
+            .map(|c| c.highlight_terms)
+            .unwrap_or_default();
+        // Use a dedicated SQLite WAL reader connection so Quick Launcher never blocks on index writes.
+        let res = if !db_path.is_empty() && db_path != ":memory:" {
+            Store::open(&db_path)
+                .ok()
+                .and_then(|s| s.search_filtered(&trimmed, MAX_QL_HITS, 0, &filter).ok())
+                .or_else(|| {
+                    store_fallback
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.search_filtered(&trimmed, MAX_QL_HITS, 0, &filter).ok())
+                })
+        } else {
+            store_fallback
+                .lock()
+                .ok()
+                .and_then(|g| g.search_filtered(&trimmed, MAX_QL_HITS, 0, &filter).ok())
+        };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (hits, total) = match res {
+            Some(r) => (r.hits, r.total),
+            None => (Vec::new(), 0),
+        };
+        if let Ok(mut g) = pending_slot.lock() {
+            *g = Some(QlSearchResult {
+                generation: gen,
+                query: trimmed,
+                hits,
+                total,
+                highlight_terms: hl_terms,
+                elapsed_ms,
+            });
+        }
+        PostMessageW(hwnd_raw as HWND, WM_QL_SEARCH_READY, 0, 0);
+    });
+}
+
+unsafe fn handle_quick_search_ready(hwnd: HWND) {
+    let updated = QL_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let st = b.as_mut()?;
+        let res = st.pending_search.lock().ok().and_then(|mut g| g.take())?;
+        if res.generation != st.search_gen {
+            return None;
+        }
+        st.searching = false;
+        st.last_searched_query = res.query;
+        st.hits = res.hits;
+        st.total_hits = res.total;
+        st.highlight_terms = res.highlight_terms;
+        st.selected = 0;
+        st.hovered = -1;
+        st.last_ms = res.elapsed_ms;
+        Some((st.dpi, st.hits.len()))
+    });
+    if let Some((dpi, hit_cnt)) = updated {
+        reposition_and_resize(hwnd, dpi, hit_cnt);
+        InvalidateRect(hwnd, null(), 0);
+    }
 }
 
 unsafe fn execute_selected(reveal_in_explorer: bool) {
@@ -763,7 +861,30 @@ unsafe extern "system" fn ql_edit_subclass_proc(
             }
             VK_RETURN => {
                 let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
-                execute_selected(ctrl);
+                let action = QL_STATE.with(|c| {
+                    let b = c.borrow();
+                    let st = b.as_ref()?;
+                    let cur = read_window_text(st.hwnd_edit);
+                    let trimmed = cur.trim();
+                    if trimmed.is_empty() {
+                        return Some(0u8);
+                    }
+                    // First Enter confirms search; pressing Enter again on matching results opens the file!
+                    if !st.has_searched || trimmed != st.last_searched_query {
+                        Some(1u8)
+                    } else if !st.searching && !st.hits.is_empty() {
+                        Some(2u8)
+                    } else if !st.searching {
+                        Some(1u8)
+                    } else {
+                        Some(0u8)
+                    }
+                });
+                match action {
+                    Some(1) => run_quick_search_async(),
+                    Some(2) => execute_selected(ctrl),
+                    _ => {}
+                }
                 return 0;
             }
             _ => {}
@@ -950,7 +1071,8 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
         }
 
         // Hairline below header
-        if !st.hits.is_empty() {
+        let show_status_row = st.hits.is_empty() && (st.searching || st.has_searched);
+        if !st.hits.is_empty() || show_status_row {
             let div_rc = RECT {
                 left: dip(12, d),
                 top: y_cur,
@@ -961,6 +1083,45 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
             FillRect(mem_dc, &div_rc, br_div);
             DeleteObject(br_div as HGDIOBJ);
             y_cur += dip(4, d);
+        }
+
+        // Compact status row while searching or when search returned 0 hits
+        if show_status_row {
+            let status_rc = RECT {
+                left: dip(18, d),
+                top: y_cur,
+                right: cw - dip(18, d),
+                bottom: y_cur + dip(36, d),
+            };
+            SelectObject(mem_dc, st.font_body as HGDIOBJ);
+            SetTextColor(
+                mem_dc,
+                if st.searching {
+                    pal.accent
+                } else {
+                    pal.ink_muted
+                },
+            );
+            let msg = if st.searching {
+                if st.en {
+                    format!("Searching \"{}\"...", st.last_searched_query)
+                } else {
+                    format!("正在检索「{}」...", st.last_searched_query)
+                }
+            } else if st.en {
+                format!("No documents matched \"{}\"", st.last_searched_query)
+            } else {
+                format!("未找到与「{}」匹配的文档", st.last_searched_query)
+            };
+            let wm = to_wide(&msg);
+            let mut tr = status_rc;
+            DrawTextW(
+                mem_dc,
+                wm.as_ptr(),
+                (wm.len() - 1) as i32,
+                &mut tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
         }
 
         // Result rows
@@ -1115,13 +1276,34 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
             DeleteObject(br_f as HGDIOBJ);
 
             SelectObject(mem_dc, st.font_small as HGDIOBJ);
-            SetTextColor(mem_dc, pal.ink_muted);
-            let left_msg = if st.en {
-                format!("{} hits · {:.1} ms", st.total_hits, st.last_ms)
+            SetTextColor(
+                mem_dc,
+                if st.searching {
+                    pal.accent
+                } else {
+                    pal.ink_muted
+                },
+            );
+            let cur_q = read_window_text(st.hwnd_edit);
+            let query_dirty = cur_q.trim() != st.last_searched_query;
+            let left_msg = if st.searching {
+                if st.en {
+                    "Searching...".to_string()
+                } else {
+                    "正在检索...".to_string()
+                }
+            } else if st.en {
+                format!("{} hits · {:.0} ms", st.total_hits, st.last_ms)
             } else {
-                format!("命中 {} 项 · {:.1} ms", st.total_hits, st.last_ms)
+                format!("命中 {} 项 · {:.0} ms", st.total_hits, st.last_ms)
             };
-            let right_msg = if st.dialog_target.is_some() {
+            let right_msg = if query_dirty {
+                if st.en {
+                    "Press Enter to Search · Tab Workbench · Esc Hide"
+                } else {
+                    "按 Enter 搜索新词 · Tab 展开工作台 · Esc 隐藏"
+                }
+            } else if st.dialog_target.is_some() {
                 if st.en {
                     "Enter Fill Dialog · Ctrl+Enter Folder · Tab Workbench · Esc Hide"
                 } else {
@@ -1211,15 +1393,38 @@ unsafe extern "system" fn ql_wnd_proc(
             let id = wparam & 0xFFFF;
             let code = ((wparam >> 16) & 0xFFFF) as u32;
             if id == ID_QL_EDIT && code == EN_CHANGE {
-                SetTimer(hwnd, TIMER_QL_DEBOUNCE, 90, None);
+                // Never run synchronous search on keystroke (eliminates Chinese IME stutter).
+                // Collapse immediately when cleared; otherwise wait for explicit Enter to search.
+                let cleared = QL_STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    let txt = read_window_text(st.hwnd_edit);
+                    if txt.trim().is_empty() {
+                        st.search_gen = st.search_gen.wrapping_add(1);
+                        st.searching = false;
+                        st.has_searched = false;
+                        st.last_searched_query.clear();
+                        st.hits.clear();
+                        st.highlight_terms.clear();
+                        st.selected = 0;
+                        st.total_hits = 0;
+                        st.last_ms = 0.0;
+                        Some((true, st.dpi))
+                    } else {
+                        Some((false, st.dpi))
+                    }
+                });
+                if let Some((is_empty, dpi)) = cleared {
+                    if is_empty {
+                        reposition_and_resize(hwnd, dpi, 0);
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
             }
             0
         }
-        WM_TIMER => {
-            if wparam == TIMER_QL_DEBOUNCE {
-                KillTimer(hwnd, TIMER_QL_DEBOUNCE);
-                run_quick_search();
-            }
+        WM_QL_SEARCH_READY => {
+            handle_quick_search_ready(hwnd);
             0
         }
         WM_ACTIVATE => {
