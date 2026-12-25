@@ -656,19 +656,7 @@ pub fn check_for_update_with_source(
         UpdateSourcePref::GitHub => check_github_update(current_version, edition),
         UpdateSourcePref::GitCode => check_gitcode_update(current_version, edition),
         UpdateSourcePref::Auto => match check_gitcode_update(current_version, edition) {
-            Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
-                Ok(UpdateCheckOutcome::UpdateAvailable(info))
-            }
-            Ok(up_to_date) => {
-                // Mirror says up-to-date; quickly check GitHub in case a brand-new release
-                // hasn't synced yet, but return mirror's UpToDate smoothly if GitHub is slow/blocked.
-                match check_github_update(current_version, edition) {
-                    Ok(UpdateCheckOutcome::UpdateAvailable(gh)) => {
-                        Ok(UpdateCheckOutcome::UpdateAvailable(gh))
-                    }
-                    _ => Ok(up_to_date),
-                }
-            }
+            Ok(outcome) => Ok(outcome),
             Err(_) => check_github_update(current_version, edition),
         },
     }
@@ -1450,13 +1438,15 @@ mod transport {
                 );
                 if sent == 0 {
                     return Err(format!(
-                        "无法连接 GitHub（错误码 {}）。若当前网络无法直连 GitHub，请检查系统代理或前往 GitHub 手动下载。",
+                        "无法连接 {}（错误码 {}）。请检查网络连接或系统代理设置。",
+                        parsed.host,
                         GetLastError()
                     ));
                 }
                 if WinHttpReceiveResponse(req.0, null_mut()) == 0 {
                     return Err(format!(
-                        "等待 GitHub 响应超时或失败（错误码 {}）。",
+                        "等待 {} 响应超时或失败（错误码 {}）。",
+                        parsed.host,
                         GetLastError()
                     ));
                 }
@@ -1483,7 +1473,7 @@ mod transport {
                 }
 
                 if status_code != 200 {
-                    return Err(format!("GitHub 返回 HTTP {status_code}"));
+                    return Err(format!("{} 返回 HTTP {status_code}", parsed.host));
                 }
 
                 let total_len = query_header_string(req.0, WINHTTP_QUERY_CONTENT_LENGTH)

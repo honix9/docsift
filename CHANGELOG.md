@@ -5,6 +5,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.5] — 2026-12-25 (Domestic GitCode Mirror Auto-Fallback & Ed25519 Offline Signature Verification)
+
+### Added
+- **Domestic China Update Mirror + Automatic GitHub Fallback (`src/updater.rs`, `src/cli.rs`, `update_ui.rs`, `main.rs`)**:
+  - Added official domestic mirror support (`https://gitcode.com/honix/wispseek`) with 4-second fast failover to official GitHub Releases (`honix9/wispseek`). Users on corporate/office networks in China can check and download updates directly at multi-MB/s without proxy or GitHub timeouts.
+  - Added Settings toggle (`更新源：国内镜像优先（自动回退）` / `仅 GitCode 国内镜像` / `仅 GitHub 官方`) persisted under `update.source`, plus CLI flag `wispseek update --source auto|gitcode|github`.
+  - Update dialog displays active mirror & offline verification badge (`GitCode 国内镜像（Ed25519 离线验签）` / `GitHub 官方源`).
+- **Mandatory Ed25519 Offline Release Signature Verification (`src/updater.rs`, `src/cli.rs`)**:
+  - Embedded official 32-byte Ed25519 verifying public key (`RELEASE_VERIFY_PUBKEY`) into WispSeek (`ed25519-dalek` strict RFC 8032 verification).
+  - Every release now publishes `SHA256SUMS.txt.sig` alongside `SHA256SUMS.txt`. All domestic mirror downloads **must** pass offline Ed25519 verification before verifying package SHA-256 and applying updates—guaranteeing mirror security identical to GitHub official releases.
+  - Added `wispseek sign --pubkey|--key|--verify` CLI utilities and `scripts/publish-gitcode.ps1` dual-publish automation.
+
+### Fixed
+- **Tray-Safe Silent Installer Upgrades (`installer/wispseek.iss`, `installer/wispseek-full.iss`)**:
+  - Added `PrepareToInstall` cleanup so upgrading over a tray-minimized `wispseek-gui.exe` never stalls on locked executables.
+
+---
+
 ## [0.3.4] — 2026-12-25 (Non-Blocking Async Two-Phase Search, Explicit Search Button & Chinese Whole-Word Precision)
 
 ### Added

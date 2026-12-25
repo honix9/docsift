@@ -19,9 +19,14 @@ $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root "dist"
 $ver = $Tag.TrimStart('v', 'V')
 
-$cli = Join-Path $dist "wispseek.exe"
-if (-not (Test-Path $cli)) { $cli = Join-Path $root "target\release\wispseek.exe" }
-if (-not (Test-Path $cli)) { throw "wispseek.exe not found in dist\ or target\release\" }
+$cli = Join-Path $root "target\release\wispseek.exe"
+$dbgCli = Join-Path $root "target\debug\wispseek.exe"
+$distCli = Join-Path $dist "wispseek.exe"
+if ((Test-Path $dbgCli) -and ((-not (Test-Path $cli)) -or ((Get-Item $dbgCli).LastWriteTimeUtc -gt (Get-Item $cli).LastWriteTimeUtc))) {
+    $cli = $dbgCli
+}
+if (-not (Test-Path $cli)) { $cli = $distCli }
+if (-not (Test-Path $cli)) { throw "wispseek.exe not found in target\release\, target\debug\, or dist\" }
 
 $sums = Join-Path $dist "SHA256SUMS.txt"
 $sig = Join-Path $dist "SHA256SUMS.txt.sig"
@@ -37,6 +42,9 @@ Write-Output "2) Verifying signature against built-in public key..."
 if ($LASTEXITCODE -ne 0) { throw "Ed25519 verify failed! Ensure RELEASE_VERIFY_PUBKEY matches $KeyFile" }
 
 $token = $env:GITCODE_TOKEN
+if ([string]::IsNullOrWhiteSpace($token)) {
+    $token = [Environment]::GetEnvironmentVariable("GITCODE_TOKEN", "User")
+}
 if ([string]::IsNullOrWhiteSpace($token)) {
     Write-Output ""
     Write-Output "SIGNED_OK: $sig is ready."
@@ -59,13 +67,14 @@ $notes = if (Test-Path $notesPath) {
 }
 
 $headers = @{
+    "Authorization" = "Bearer $token"
     "PRIVATE-TOKEN" = $token
     "User-Agent" = "WispSeek-Release-Sync"
     "Accept" = "application/json"
 }
 
 Write-Output "3) Creating GitCode Release $Tag on $Repo..."
-$createUrl = "https://api.gitcode.com/api/v5/repos/$Repo/releases?access_token=$([uri]::EscapeDataString($token))"
+$createUrl = "https://api.gitcode.com/api/v5/repos/$Repo/releases"
 $bodyObj = @{
     tag_name = $Tag
     name = "WispSeek $Tag"
@@ -94,7 +103,7 @@ foreach ($a in $assets) {
     $fp = Join-Path $dist $a
     if (-not (Test-Path $fp)) { throw "Missing asset: $fp" }
     Write-Output "4) Uploading $a to GitCode..."
-    $upUrl = "https://api.gitcode.com/api/v5/repos/$Repo/releases/$Tag/upload_url?file_name=$([uri]::EscapeDataString($a))&access_token=$([uri]::EscapeDataString($token))"
+    $upUrl = "https://api.gitcode.com/api/v5/repos/$Repo/releases/$Tag/upload_url?file_name=$([uri]::EscapeDataString($a))"
     $meta = Invoke-RestMethod -Method Get -Uri $upUrl -Headers $headers
     $putUrl = $meta.url
     if (-not $putUrl) { throw "GitCode upload_url did not return presigned URL for $a" }
