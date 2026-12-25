@@ -698,14 +698,128 @@ pub fn tokenize(text: &str) -> Vec<String> {
 }
 
 /// Formats tokenized text as a space-separated string suitable for FTS5 insertion.
+///
+/// Inserts a lightweight non-CJK boundary marker (`xbk`) whenever two CJK runs are separated
+/// by punctuation, brackets, whitespace, or newlines so FTS5 phrase queries (such as `"年 会"`)
+/// never falsely bridge across clause boundaries like `"2025年，会上..."` or `"2025年\n会场"`.
 pub fn fts_tokens(text: &str) -> String {
-    tokenize(text).join(" ")
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut buf: Vec<char> = Vec::new();
+    let mut buf_is_cjk: Option<bool> = None;
+    let mut prev_ended_cjk = false;
+    let mut saw_separator_since_cjk = false;
+
+    let flush = |out: &mut Vec<String>,
+                 buf: &mut Vec<char>,
+                 buf_is_cjk: &mut Option<bool>,
+                 prev_ended_cjk: &mut bool,
+                 saw_sep: &mut bool| {
+        if buf.is_empty() {
+            return;
+        }
+        if *buf_is_cjk == Some(true) {
+            if *prev_ended_cjk && *saw_sep {
+                out.push("xbk".to_string());
+            }
+            if buf.len() == 1 {
+                out.push(buf[0].to_string());
+            } else {
+                let run: String = buf.iter().collect();
+                out.extend(crate::cjk_seg::segment_cjk_for_fts(&run));
+            }
+            *prev_ended_cjk = true;
+            *saw_sep = false;
+        } else {
+            let word: String = buf.iter().flat_map(|c| c.to_lowercase()).collect();
+            if !word.is_empty() {
+                out.push(word);
+                *prev_ended_cjk = false;
+                *saw_sep = false;
+            }
+        }
+        buf.clear();
+        *buf_is_cjk = None;
+    };
+
+    let norm_text = normalize_cjk_phrases(text);
+    for ch in norm_text.nfkc() {
+        if is_cjk(ch) {
+            if buf_is_cjk == Some(false) {
+                flush(
+                    &mut out,
+                    &mut buf,
+                    &mut buf_is_cjk,
+                    &mut prev_ended_cjk,
+                    &mut saw_separator_since_cjk,
+                );
+            }
+            buf.push(normalize_cjk_char(ch));
+            buf_is_cjk = Some(true);
+        } else if ch.is_alphanumeric() {
+            if buf_is_cjk == Some(true) {
+                flush(
+                    &mut out,
+                    &mut buf,
+                    &mut buf_is_cjk,
+                    &mut prev_ended_cjk,
+                    &mut saw_separator_since_cjk,
+                );
+            }
+            buf.push(ch);
+            buf_is_cjk = Some(false);
+        } else {
+            flush(
+                &mut out,
+                &mut buf,
+                &mut buf_is_cjk,
+                &mut prev_ended_cjk,
+                &mut saw_separator_since_cjk,
+            );
+            if prev_ended_cjk {
+                saw_separator_since_cjk = true;
+            }
+        }
+
+        if buf.len() > MAX_BUFFER_CHARS {
+            let carry = if buf_is_cjk == Some(true) {
+                buf.last().copied()
+            } else {
+                None
+            };
+            flush(
+                &mut out,
+                &mut buf,
+                &mut buf_is_cjk,
+                &mut prev_ended_cjk,
+                &mut saw_separator_since_cjk,
+            );
+            if let Some(last_cjk) = carry {
+                buf.push(last_cjk);
+                buf_is_cjk = Some(true);
+            }
+        }
+    }
+
+    flush(
+        &mut out,
+        &mut buf,
+        &mut buf_is_cjk,
+        &mut prev_ended_cjk,
+        &mut saw_separator_since_cjk,
+    );
+    out.join(" ")
 }
 
 /// Tokenizes a filename into standard FTS tokens plus Chinese Pinyin full-spelling and initials
 /// so queries like `cwbb` or `caiwubaobiao` match `2026财务报表.xlsx` instantly.
 pub fn filename_fts_tokens(filename: &str) -> String {
-    let mut tokens = tokenize(filename);
+    let mut tokens: Vec<String> = fts_tokens(filename)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
 
     let mut run_full = String::new();
     let mut run_initials = String::new();
@@ -782,10 +896,43 @@ pub fn highlight_regex_span(body: &str, re: &Regex, window: usize) -> Option<Str
     Some(snippet)
 }
 
-/// Extracts a UTF-8 safe context snippet of `±window` characters around the first matched term.
-pub fn highlight_span(body: &str, terms: &[String], window: usize) -> String {
-    if body.is_empty() {
-        return String::new();
+/// Returns true if `text` contains at least one whole query term (NFKC + lowercase + T2S).
+pub fn contains_any_whole_term(text: &str, terms: &[String]) -> bool {
+    if text.is_empty() || terms.is_empty() {
+        return false;
+    }
+    let lower_chars: Vec<char> = text
+        .nfkc()
+        .flat_map(|c| c.to_lowercase())
+        .map(normalize_cjk_char)
+        .collect();
+    for term in terms {
+        let clean = term.trim().trim_end_matches('*');
+        if clean.is_empty() {
+            continue;
+        }
+        let needle: Vec<char> = clean
+            .nfkc()
+            .flat_map(|c| c.to_lowercase())
+            .map(normalize_cjk_char)
+            .collect();
+        if !needle.is_empty()
+            && needle.len() <= lower_chars.len()
+            && lower_chars
+                .windows(needle.len())
+                .any(|win| win == needle.as_slice())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts a UTF-8 safe context snippet of `±window` characters around the first exact match
+/// of any whole term in `terms`. Returns `None` if none of `terms` occur in `body`.
+pub fn highlight_span_strict(body: &str, terms: &[String], window: usize) -> Option<String> {
+    if body.is_empty() || terms.is_empty() {
+        return None;
     }
 
     let chars: Vec<char> = body.chars().collect();
@@ -796,10 +943,11 @@ pub fn highlight_span(body: &str, terms: &[String], window: usize) -> String {
 
     let mut match_pos: Option<usize> = None;
     for term in terms {
-        if term.is_empty() {
+        let clean = term.trim().trim_end_matches('*');
+        if clean.is_empty() {
             continue;
         }
-        let needle: Vec<char> = term
+        let needle: Vec<char> = clean
             .nfkc()
             .flat_map(|c| c.to_lowercase())
             .map(normalize_cjk_char)
@@ -819,11 +967,7 @@ pub fn highlight_span(body: &str, terms: &[String], window: usize) -> String {
         }
     }
 
-    let Some(pos) = match_pos else {
-        let end = chars.len().min(window.saturating_mul(2));
-        return chars[..end].iter().collect();
-    };
-
+    let pos = match_pos?;
     let start = pos.saturating_sub(window);
     let end = (pos + window).min(chars.len());
     let mut snippet = String::with_capacity((end - start) * 2 + 6);
@@ -836,7 +980,20 @@ pub fn highlight_span(body: &str, terms: &[String], window: usize) -> String {
     if end < chars.len() {
         snippet.push_str("...");
     }
-    snippet
+    Some(snippet)
+}
+
+/// Extracts a UTF-8 safe context snippet of `±window` characters around the first matched term.
+pub fn highlight_span(body: &str, terms: &[String], window: usize) -> String {
+    if body.is_empty() {
+        return String::new();
+    }
+    if let Some(found) = highlight_span_strict(body, terms, window) {
+        return found;
+    }
+    let chars: Vec<char> = body.chars().collect();
+    let end = chars.len().min(window.saturating_mul(2));
+    chars[..end].iter().collect()
 }
 
 #[cfg(test)]

@@ -26,7 +26,8 @@ use crate::subproc::{
     current_worker_executable, run_subprocess_extract, ArchiveEntry, DEFAULT_SUBPROC_TIMEOUT,
 };
 use crate::tokenizer::{
-    filename_fts_tokens, fts_tokens, highlight_regex_span, highlight_span, TOKENIZER_VERSION,
+    contains_any_whole_term, filename_fts_tokens, fts_tokens, highlight_regex_span, highlight_span,
+    highlight_span_strict, TOKENIZER_VERSION,
 };
 
 /// Default minimum image size (8 KiB per SPEC §7) to skip tiny icons/thumbnails during OCR.
@@ -345,6 +346,9 @@ pub struct SearchFilter {
     /// When true, skips synchronous persistent vector recall inside `search_filtered`
     /// so GUI callers can execute vector fusion asynchronously without blocking the UI thread.
     pub skip_vector_recall: bool,
+    /// When true, skips synchronous on-disk snippet extraction during `search_filtered` so the
+    /// GUI can return ranked results in milliseconds and hydrate visible snippets asynchronously.
+    pub skip_heavy_snippets: bool,
     /// Result ordering.
     pub sort_by: SortOrder,
 }
@@ -2108,7 +2112,17 @@ impl Store {
                 )
                 .unwrap_or((0, 0.0, STATUS_OK));
 
-            let snippet = if status == STATUS_OK {
+            let snippet = if eff_filter.skip_heavy_snippets {
+                if status != STATUS_OK || eff_filter.name_only {
+                    let fname = Path::new(&path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&path);
+                    format!("[文件名匹配] {fname}")
+                } else {
+                    String::new()
+                }
+            } else if status == STATUS_OK {
                 read_snippet_on_demand(
                     Path::new(&path),
                     &highlight_terms,
@@ -3710,57 +3724,172 @@ fn read_excerpt_for_embedding(
     }
 }
 
+/// Result of asynchronously hydrating and verifying a single search hit's snippet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnippetHydration {
+    /// Body text contained an exact match; ready-to-display snippet.
+    Matched(String),
+    /// Body did not contain the exact term, but the filename/path matched cleanly.
+    FilenameOnly(String),
+    /// The complete file text was read (not truncated) and neither body nor filename contained
+    /// any whole query term (e.g. legacy cross-punctuation FTS5 phrase noise like `2025年，会上`).
+    FalsePositive,
+    /// Extraction unavailable or no query terms; leave snippet empty or show excerpt.
+    Empty,
+}
+
+/// Extracts redacted leading text from `path` (up to `SNIPPET_READ_LIMIT`), returning
+/// `(redacted_text, was_truncated)` for snippet hydration & bounded GUI LRU caching.
+pub fn extract_snippet_source_text(
+    path: &Path,
+    worker_exe: Option<&Path>,
+    subproc_timeout: std::time::Duration,
+) -> Option<(String, bool)> {
+    let path_str = path.to_string_lossy();
+    if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
+        let exe = worker_exe?;
+        let resp = run_subprocess_extract(
+            exe,
+            Path::new(archive_path),
+            SNIPPET_READ_LIMIT,
+            subproc_timeout,
+        )
+        .ok()?;
+        let found = resp
+            .meta
+            .entries
+            .into_iter()
+            .find(|e| e.virtual_path.ends_with(&format!("!/{inner_name}")))?;
+        let (clean, _) = crate::secrets::redact_secrets(&found.text);
+        let trunc = clean.len() >= SNIPPET_READ_LIMIT.saturating_sub(256);
+        return Some((clean, trunc));
+    }
+
+    match route_extractor(path) {
+        Some(ExtractorKind::Text) => {
+            let extracted = extract_text_file(path, SNIPPET_READ_LIMIT).ok()?;
+            let (clean, _) = crate::secrets::redact_secrets(&extracted.text);
+            Some((clean, extracted.truncated))
+        }
+        Some(ExtractorKind::Office | ExtractorKind::Pdf) => {
+            let exe = worker_exe?;
+            let resp =
+                run_subprocess_extract(exe, path, SNIPPET_READ_LIMIT, subproc_timeout).ok()?;
+            if !resp.ok {
+                return None;
+            }
+            let (clean, _) = crate::secrets::redact_secrets(&resp.text);
+            let trunc = clean.ends_with("[truncated]")
+                || clean.len() >= SNIPPET_READ_LIMIT.saturating_sub(256);
+            Some((clean, trunc))
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates an extracted document body against whole query terms / regex, producing either a
+/// strict snippet, a filename-match label, or a `FalsePositive` signal when a non-truncated
+/// document truly lacks the searched Chinese/Western whole term.
+pub fn hydrate_snippet_from_text(
+    path: &Path,
+    clean_text: &str,
+    truncated: bool,
+    highlight_terms: &[String],
+    active_regex: Option<&str>,
+) -> SnippetHydration {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let path_str = path.to_string_lossy();
+
+    if let Some(pat) = active_regex {
+        if let Ok(re) = RegexBuilder::new(pat)
+            .case_insensitive(true)
+            .size_limit(2 * 1024 * 1024)
+            .build()
+        {
+            if let Some(snip) = highlight_regex_span(clean_text, &re, DEFAULT_SNIPPET_WINDOW) {
+                return SnippetHydration::Matched(snip);
+            }
+            if re.is_match(&fname) {
+                return SnippetHydration::FilenameOnly(format!("[文件名匹配] {fname}"));
+            }
+            if !truncated {
+                return SnippetHydration::FalsePositive;
+            }
+        }
+    }
+
+    if highlight_terms.is_empty() {
+        return if clean_text.is_empty() {
+            SnippetHydration::Empty
+        } else {
+            SnippetHydration::Matched(highlight_span(clean_text, &[], DEFAULT_SNIPPET_WINDOW))
+        };
+    }
+
+    if let Some(snip) = highlight_span_strict(clean_text, highlight_terms, DEFAULT_SNIPPET_WINDOW) {
+        return SnippetHydration::Matched(snip);
+    }
+
+    if contains_any_whole_term(&fname, highlight_terms)
+        || contains_any_whole_term(&path_str, highlight_terms)
+    {
+        return SnippetHydration::FilenameOnly(format!("[文件名匹配] {fname}"));
+    }
+
+    // Check if the query is purely ASCII/pinyin (which legitimately matches filename pinyin
+    // without appearing verbatim in Chinese body text) before marking FalsePositive.
+    let has_cjk_query = highlight_terms
+        .iter()
+        .any(|t| t.chars().any(crate::tokenizer::is_cjk));
+    if !truncated && has_cjk_query && !clean_text.is_empty() {
+        return SnippetHydration::FalsePositive;
+    }
+
+    if truncated {
+        SnippetHydration::Matched(highlight_span(clean_text, &[], DEFAULT_SNIPPET_WINDOW))
+    } else {
+        SnippetHydration::Empty
+    }
+}
+
+/// Convenience helper that extracts text from `path` and hydrates its verified snippet.
+pub fn hydrate_hit_snippet(
+    path: &Path,
+    highlight_terms: &[String],
+    active_regex: Option<&str>,
+    worker_exe: Option<&Path>,
+    subproc_timeout: std::time::Duration,
+) -> SnippetHydration {
+    let Some((clean, truncated)) = extract_snippet_source_text(path, worker_exe, subproc_timeout)
+    else {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !highlight_terms.is_empty()
+            && (contains_any_whole_term(fname, highlight_terms)
+                || contains_any_whole_term(&path.to_string_lossy(), highlight_terms))
+        {
+            return SnippetHydration::FilenameOnly(format!("[文件名匹配] {fname}"));
+        }
+        return SnippetHydration::Empty;
+    };
+    hydrate_snippet_from_text(path, &clean, truncated, highlight_terms, active_regex)
+}
+
 fn read_snippet_on_demand(
     path: &Path,
     highlight_terms: &[String],
     worker_exe: Option<&Path>,
     subproc_timeout: std::time::Duration,
 ) -> String {
-    let path_str = path.to_string_lossy();
-    if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
-        if let Some(exe) = worker_exe {
-            if let Ok(resp) = run_subprocess_extract(
-                exe,
-                Path::new(archive_path),
-                SNIPPET_READ_LIMIT,
-                subproc_timeout,
-            ) {
-                if let Some(found) = resp
-                    .meta
-                    .entries
-                    .into_iter()
-                    .find(|e| e.virtual_path.ends_with(&format!("!/{inner_name}")))
-                {
-                    let (clean, _) = crate::secrets::redact_secrets(&found.text);
-                    return highlight_span(&clean, highlight_terms, DEFAULT_SNIPPET_WINDOW);
-                }
-            }
-        }
-        return String::new();
-    }
-
-    match route_extractor(path) {
-        Some(ExtractorKind::Text) => match extract_text_file(path, SNIPPET_READ_LIMIT) {
-            Ok(extracted) => {
-                let (clean, _) = crate::secrets::redact_secrets(&extracted.text);
-                highlight_span(&clean, highlight_terms, DEFAULT_SNIPPET_WINDOW)
-            }
-            Err(_) => String::new(),
-        },
-        Some(ExtractorKind::Office | ExtractorKind::Pdf) => {
-            if let Some(exe) = worker_exe {
-                if let Ok(resp) =
-                    run_subprocess_extract(exe, path, SNIPPET_READ_LIMIT, subproc_timeout)
-                {
-                    if resp.ok {
-                        let (clean, _) = crate::secrets::redact_secrets(&resp.text);
-                        return highlight_span(&clean, highlight_terms, DEFAULT_SNIPPET_WINDOW);
-                    }
-                }
-            }
-            String::new()
-        }
-        _ => String::new(),
+    match hydrate_hit_snippet(path, highlight_terms, None, worker_exe, subproc_timeout) {
+        SnippetHydration::Matched(s) | SnippetHydration::FilenameOnly(s) => s,
+        SnippetHydration::FalsePositive | SnippetHydration::Empty => String::new(),
     }
 }
 

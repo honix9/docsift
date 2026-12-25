@@ -45,7 +45,7 @@ mod win_gui {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -53,15 +53,15 @@ mod win_gui {
     use regex::RegexBuilder;
     use windows_sys::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HMODULE, HWND,
-        LPARAM, LRESULT, POINT, RECT, WPARAM,
+        LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW,
-        EndPaint, FillRect, GetDeviceCaps, GetStockObject, InvalidateRect, RedrawWindow,
-        ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-        DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT,
-        HGDIOBJ, LOGPIXELSX, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+        EndPaint, FillRect, GetDeviceCaps, GetStockObject, GetTextExtentPoint32W, InvalidateRect,
+        RedrawWindow, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC,
+        HFONT, HGDIOBJ, LOGPIXELSX, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
         RDW_UPDATENOW, TRANSPARENT, WHITE_BRUSH,
     };
     use windows_sys::Win32::System::Com::{
@@ -109,7 +109,7 @@ mod win_gui {
         GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW,
         PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-        SetProcessDPIAware, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+        SetProcessDPIAware, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
         TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW,
         CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
         GWLP_WNDPROC, GWL_STYLE, HICON, IDC_ARROW, IDC_HAND, IDC_SIZENS, IDC_SIZEWE,
@@ -126,7 +126,10 @@ mod win_gui {
     use wispseek::api::ApiServer;
     use wispseek::disks::{list_local_drives, LocalDrive};
     use wispseek::extractor::{extract_text_file, route_extractor, ExtractorKind};
-    use wispseek::index::{SavedView, ScanPhase, SearchFilter, SearchHit, SortOrder, Store};
+    use wispseek::index::{
+        extract_snippet_source_text, hydrate_snippet_from_text, SavedView, ScanPhase, SearchFilter,
+        SearchHit, SearchResult, SnippetHydration, SortOrder, Store,
+    };
     use wispseek::power::query_power_state;
     use wispseek::query::{compile_query, extract_inline_modifiers};
     use wispseek::subproc::{
@@ -165,6 +168,10 @@ mod win_gui {
     const WM_SCAN_PROGRESS: u32 = WM_APP + 4;
     const WM_PREVIEW_READY: u32 = WM_APP + 5;
     const WM_LOAD_MORE_HITS: u32 = WM_APP + 6;
+    const WM_SEARCH_READY: u32 = WM_APP + 11;
+    const WM_SNIPPET_READY: u32 = WM_APP + 12;
+    const WM_LOAD_MORE_READY: u32 = WM_APP + 13;
+    const LVM_REDRAWITEMS_MSG: u32 = 0x1015;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const LVM_ENSUREVISIBLE_MSG: u32 = 0x1013;
     const LVSICF_NOINVALIDATEALL_NOSCROLL: isize = 0x0003;
@@ -352,6 +359,7 @@ mod win_gui {
     const ID_BTN_PFIND_CLOSE: usize = 147;
     const ID_BTN_DOC_DIFF: usize = 148;
     const ID_BTN_DOC_DIFF_TOOL: usize = 149;
+    const ID_BTN_SEARCH: usize = 150;
 
     // Popup menu command IDs
     const ID_DATE_MENU_BASE: usize = 160;
@@ -517,6 +525,30 @@ mod win_gui {
         is_code_like: bool,
     }
 
+    struct SearchPendingPayload {
+        gen: u64,
+        query: String,
+        filter: SearchFilter,
+        elapsed_ms: f64,
+        should_async_vec: bool,
+        result: Result<SearchResult, String>,
+    }
+
+    struct SnippetUpdate {
+        gen: u64,
+        file_id: i64,
+        path: String,
+        outcome: SnippetHydration,
+    }
+
+    struct LoadMorePayload {
+        gen: u64,
+        offset: usize,
+        hits: Vec<SearchHit>,
+    }
+
+    type SnippetTextCache = Arc<Mutex<Vec<(String, u64, String, bool)>>>;
+
     struct PreviewPayload {
         req_id: u64,
         hit: SearchHit,
@@ -582,6 +614,16 @@ mod win_gui {
         quick_launcher_mode: bool,
         vec_build_msg: Arc<Mutex<String>>,
         search_gen: u64,
+        search_gen_atomic: Arc<AtomicU64>,
+        searching: bool,
+        searching_query: String,
+        hydrating_gen: u64,
+        search_pending: Arc<Mutex<Option<SearchPendingPayload>>>,
+        snippet_updates: Arc<Mutex<Vec<SnippetUpdate>>>,
+        snippet_text_cache: SnippetTextCache,
+        load_more_pending: Arc<Mutex<Option<LoadMorePayload>>>,
+        pending_focus_path: Option<String>,
+        db_path_str: String,
         semantic_pending: SemanticPendingSlot,
         available_update: Option<wispseek::updater::ReleaseInfo>,
         update_check_slot: UpdateCheckSlot,
@@ -627,6 +669,7 @@ mod win_gui {
         hwnd_main: HWND,
         hwnd_search: HWND,
         hwnd_btn_clear: HWND,
+        hwnd_btn_search: HWND,
         hwnd_btn_rescan: HWND,
         hwnd_btn_settings: HWND,
         hwnd_btn_more: HWND,
@@ -1141,6 +1184,20 @@ mod win_gui {
                 hinstance,
                 null(),
             );
+            let hwnd_btn_search = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("搜索").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                68,
+                34,
+                hwnd,
+                ID_BTN_SEARCH as _,
+                hinstance,
+                null(),
+            );
             let hwnd_btn_rescan = CreateWindowExW(
                 0,
                 btn_cls.as_ptr(),
@@ -1645,7 +1702,8 @@ mod win_gui {
 
             // Apply fonts cleanly
             SendMessageW(hwnd_search, WM_SETFONT, font_search as usize, 1);
-            SendMessageW(hwnd_btn_rescan, WM_SETFONT, font_bold as usize, 1);
+            SendMessageW(hwnd_btn_search, WM_SETFONT, font_bold as usize, 1);
+            SendMessageW(hwnd_btn_rescan, WM_SETFONT, font_body as usize, 1);
             SendMessageW(hwnd_btn_empty_add, WM_SETFONT, font_bold as usize, 1);
             for ctrl in [
                 hwnd_btn_settings,
@@ -1700,6 +1758,7 @@ mod win_gui {
             ORIG_LIST_PROC.store(orig_list_raw as usize, Ordering::Relaxed);
             for b in [
                 hwnd_btn_clear,
+                hwnd_btn_search,
                 hwnd_btn_rescan,
                 hwnd_btn_settings,
                 hwnd_btn_more,
@@ -1798,6 +1857,16 @@ mod win_gui {
                     quick_launcher_mode: init_quick_launcher,
                     vec_build_msg: Arc::new(Mutex::new(String::new())),
                     search_gen: 0,
+                    search_gen_atomic: Arc::new(AtomicU64::new(0)),
+                    searching: false,
+                    searching_query: String::new(),
+                    hydrating_gen: 0,
+                    search_pending: Arc::new(Mutex::new(None)),
+                    snippet_updates: Arc::new(Mutex::new(Vec::new())),
+                    snippet_text_cache: Arc::new(Mutex::new(Vec::new())),
+                    load_more_pending: Arc::new(Mutex::new(None)),
+                    pending_focus_path: None,
+                    db_path_str: db_path.to_string_lossy().into_owned(),
                     semantic_pending: Arc::new(Mutex::new(None)),
                     available_update: None,
                     update_check_slot: Arc::new(Mutex::new(None)),
@@ -1838,6 +1907,7 @@ mod win_gui {
                     hwnd_main: hwnd,
                     hwnd_search,
                     hwnd_btn_clear,
+                    hwnd_btn_search,
                     hwnd_btn_rescan,
                     hwnd_btn_settings,
                     hwnd_btn_more,
@@ -2040,17 +2110,30 @@ mod win_gui {
                         return 0;
                     }
                 } else if vk == VK_RETURN {
-                    let has_hits = STATE.with(|c| {
+                    let typed = get_window_text(hwnd);
+                    let action = STATE.with(|c| {
                         c.try_borrow()
                             .ok()
-                            .and_then(|b| b.as_ref().map(|s| !s.hits.is_empty()))
-                            .unwrap_or(false)
+                            .and_then(|b| {
+                                b.as_ref().map(|s| {
+                                    let needs_search = !typed.trim().is_empty()
+                                        && (typed.trim() != s.active_query.trim()
+                                            || s.hits.is_empty()
+                                            || s.searching);
+                                    (needs_search, !s.hits.is_empty())
+                                })
+                            })
+                            .unwrap_or((true, false))
                     });
-                    if has_hits {
+                    if action.0 {
+                        perform_search();
+                        return 0;
+                    } else if action.1 {
                         let shift = (GetKeyState(VK_SHIFT as i32) & (0x8000u16 as i16)) != 0;
                         open_selected_hit(shift);
                         return 0;
                     }
+                    return 0;
                 }
             }
             _ => {}
@@ -2483,6 +2566,7 @@ mod win_gui {
                     let hit = st.hits.get(row)?.clone();
                     let need_more = row + 40 >= st.hits.len()
                         && st.hits.len() < st.total_hits.min(MAX_GUI_HITS);
+                    let is_hydrating = st.hydrating_gen == st.search_gen && st.hydrating_gen > 0;
                     Some((
                         hit,
                         st.highlight_terms.clone(),
@@ -2492,6 +2576,8 @@ mod win_gui {
                         st.hwnd_list,
                         st.hwnd_main,
                         need_more,
+                        is_hydrating,
+                        st.lang.is_en(),
                         st.dpi,
                         st.font_body,
                         st.font_bold,
@@ -2509,6 +2595,8 @@ mod win_gui {
                     hwnd_list,
                     hwnd_main,
                     need_more,
+                    is_hydrating,
+                    en,
                     dpi,
                     font_body,
                     font_bold,
@@ -2696,10 +2784,41 @@ mod win_gui {
                     let snip_mid = snip_top + dip(18, dpi);
                     let snip_bot = snip_mid + dip(18, dpi);
                     if clean_snip.is_empty() {
+                        let is_doc_kind = matches!(
+                            route_extractor(Path::new(&hit.path)),
+                            Some(
+                                ExtractorKind::Text
+                                    | ExtractorKind::Office
+                                    | ExtractorKind::Pdf
+                                    | ExtractorKind::Archive
+                            )
+                        );
                         let fallback_hint = if let (Some(w), Some(h)) = (hit.width, hit.height) {
-                            format!("图片文件 · {w}×{h}（点击右侧「原页预览」查看原图）")
+                            if en {
+                                format!("Image · {w}×{h} (click Page View to inspect)")
+                            } else {
+                                format!("图片文件 · {w}×{h}（点击右侧「原页预览」查看原图）")
+                            }
                         } else if path_visual_kind(&hit.path) == 1 {
-                            "图片文件 · 文件名索引命中（点击右侧查看原图）".to_string()
+                            if en {
+                                "Image · Filename match (click Page View)".to_string()
+                            } else {
+                                "图片文件 · 文件名索引命中（点击右侧查看原图）".to_string()
+                            }
+                        } else if is_hydrating && is_doc_kind {
+                            if en {
+                                "Loading matched excerpt...".to_string()
+                            } else {
+                                "正在提取命中片段...".to_string()
+                            }
+                        } else if is_doc_kind {
+                            if en {
+                                "Document matched — click to open full preview".to_string()
+                            } else {
+                                "正文或路径命中 · 点击查看右侧全文预览".to_string()
+                            }
+                        } else if en {
+                            "Filename index match (press Enter to open)".to_string()
                         } else {
                             "全盘文件名索引命中（非正文格式 · 回车或点击右侧打开）".to_string()
                         };
@@ -2911,10 +3030,36 @@ mod win_gui {
                         .collect::<Vec<_>>()
                         .join(" ");
                     if clean_snip.is_empty() {
+                        let is_doc_kind = matches!(
+                            route_extractor(Path::new(&hit.path)),
+                            Some(
+                                ExtractorKind::Text
+                                    | ExtractorKind::Office
+                                    | ExtractorKind::Pdf
+                                    | ExtractorKind::Archive
+                            )
+                        );
                         let mut r = snip_rc;
                         SelectObject(hdc, font_small as HGDIOBJ);
                         SetTextColor(hdc, pal.ink_muted);
-                        let wf = to_wide("文件名索引命中（非正文格式）");
+                        let lbl = if is_hydrating && is_doc_kind {
+                            if en {
+                                "Loading excerpt..."
+                            } else {
+                                "正在提取命中片段..."
+                            }
+                        } else if is_doc_kind {
+                            if en {
+                                "Click to preview full text"
+                            } else {
+                                "点击查看右侧全文预览"
+                            }
+                        } else if en {
+                            "Filename index match"
+                        } else {
+                            "文件名索引命中（非正文格式）"
+                        };
+                        let wf = to_wide(lbl);
                         DrawTextW(
                             hdc,
                             wf.as_ptr(),
@@ -3712,11 +3857,14 @@ mod win_gui {
 
         let is_primary = matches!(
             id,
-            ID_BTN_RESCAN | ID_BTN_EMPTY_QUICK_START | ID_SET_BTN_SAVE | ID_SET_BTN_ALL_DRIVES
+            ID_BTN_SEARCH | ID_BTN_EMPTY_QUICK_START | ID_SET_BTN_SAVE | ID_SET_BTN_ALL_DRIVES
         );
         let is_danger_outline = id == ID_SET_BTN_RESET;
         let is_more = id == ID_BTN_MORE;
-        let is_toolbar_quiet = matches!(id, ID_BTN_SETTINGS | ID_BTN_MORE | ID_BTN_EMPTY_ADD_ROOT);
+        let is_toolbar_quiet = matches!(
+            id,
+            ID_BTN_RESCAN | ID_BTN_SETTINGS | ID_BTN_MORE | ID_BTN_EMPTY_ADD_ROOT
+        );
 
         let (fill, stroke, ink) = if id == ID_BTN_RESCAN && scanning {
             let f = if pressed || hovered {
@@ -3865,11 +4013,16 @@ mod win_gui {
                 bottom: cmd_bottom,
             };
 
+            let b_search = if st.lang.is_en() {
+                dip(72, d)
+            } else {
+                dip(64, d)
+            };
             let b_sync = dip(88, d);
             let b_set = dip(84, d);
             let b_more = dip(38, d);
-            let right_total = b_sync + b_set + b_more + gap * 3;
-            let search_w = (w - m * 2 - right_total).max(260);
+            let right_total = b_search + b_sync + b_set + b_more + gap * 4;
+            let search_w = (w - m * 2 - right_total).max(240);
 
             st.rc_search_box = RECT {
                 left: m,
@@ -3878,16 +4031,36 @@ mod win_gui {
                 bottom: cmd_top + search_h,
             };
 
-            let has_query = !get_window_text(st.hwnd_search).is_empty();
+            let q_cur = get_window_text(st.hwnd_search);
+            let has_query = !q_cur.is_empty();
             let clear_sz = dip(22, d);
             let clear_x = st.rc_search_box.right - clear_sz - dip(10, d);
             let clear_y = cmd_top + (search_h - clear_sz) / 2;
             moves.push((st.hwnd_btn_clear, clear_x, clear_y, clear_sz, clear_sz));
             shows.push((st.hwnd_btn_clear, if has_query { SW_SHOW } else { SW_HIDE }));
 
+            let show_telemetry = st.searching
+                || (!q_cur.trim().is_empty() && q_cur.trim() == st.active_query.trim());
+            let telemetry_reserve = if show_telemetry {
+                let badge = format_query_telemetry(
+                    st.searching,
+                    st.total_hits,
+                    st.last_query_ms,
+                    st.lang.is_en(),
+                );
+                let tw = measure_text_width_px(st.font_small, &badge);
+                (tw + dip(16, d)).min((search_w * 46 / 100).max(dip(120, d)))
+            } else {
+                0
+            };
+
             let edit_left = st.rc_search_box.left + dip(38, d);
-            let edit_right_pad = if has_query { dip(146, d) } else { dip(18, d) };
-            let edit_w = (st.rc_search_box.right - edit_left - edit_right_pad).max(120);
+            let edit_right_pad = if has_query {
+                clear_sz + dip(18, d) + telemetry_reserve
+            } else {
+                dip(18, d)
+            };
+            let edit_w = (st.rc_search_box.right - edit_left - edit_right_pad).max(110);
             let edit_h = dip(22, d);
             let edit_y = cmd_top + (search_h - edit_h) / 2 + dip(1, d);
             moves.push((st.hwnd_search, edit_left, edit_y, edit_w, edit_h));
@@ -3895,6 +4068,8 @@ mod win_gui {
             let mut bx = st.rc_search_box.right + gap;
             let tb_h = dip(34, d);
             let tb_y = cmd_top + (search_h - tb_h) / 2;
+            moves.push((st.hwnd_btn_search, bx, tb_y, b_search, tb_h));
+            bx += b_search + gap;
             moves.push((st.hwnd_btn_rescan, bx, tb_y, b_sync, tb_h));
             bx += b_sync + gap;
             moves.push((st.hwnd_btn_settings, bx, tb_y, b_set, tb_h));
@@ -4449,24 +4624,45 @@ mod win_gui {
                 );
             }
 
-            // Live query telemetry tucked quietly inside right end of search bar
+            // Live query telemetry tucked quietly inside right end of search bar (dynamically measured)
             let query_text = get_window_text(st.hwnd_search);
-            if !query_text.trim().is_empty() {
-                let badge_txt = if st.lang.is_en() {
-                    format!("{} hits  {:.1} ms", format_count(st.total_hits), st.last_query_ms)
+            let show_telemetry = st.searching
+                || (!query_text.trim().is_empty() && query_text.trim() == st.active_query.trim());
+            if show_telemetry {
+                let badge_txt = format_query_telemetry(
+                    st.searching,
+                    st.total_hits,
+                    st.last_query_ms,
+                    st.lang.is_en(),
+                );
+                let use_font = if st.searching {
+                    st.font_small_bold
                 } else {
-                    format!("{} 项  {:.1} ms", format_count(st.total_hits), st.last_query_ms)
+                    st.font_small
                 };
+                let old_f = SelectObject(hdc, use_font as HGDIOBJ);
+                let wb = to_wide(&badge_txt);
+                let mut sz: SIZE = zeroed();
+                GetTextExtentPoint32W(hdc, wb.as_ptr(), (wb.len() - 1) as i32, &mut sz);
+                let b_right = st.rc_search_box.right - dip(38, d);
+                let max_bw = ((st.rc_search_box.right - st.rc_search_box.left) * 48 / 100)
+                    .max(dip(120, d));
+                let draw_w = (sz.cx + dip(8, d)).min(max_bw);
                 let mut brc = RECT {
-                    left: st.rc_search_box.right - dip(146, d),
+                    left: (b_right - draw_w).max(st.rc_search_box.left + dip(120, d)),
                     top: st.rc_search_box.top,
-                    right: st.rc_search_box.right - dip(38, d),
+                    right: b_right,
                     bottom: st.rc_search_box.bottom,
                 };
-                let old_f = SelectObject(hdc, st.font_small as HGDIOBJ);
                 SetBkMode(hdc, TRANSPARENT as i32);
-                SetTextColor(hdc, pal.ink_muted);
-                let wb = to_wide(&badge_txt);
+                SetTextColor(
+                    hdc,
+                    if st.searching {
+                        pal.accent_text
+                    } else {
+                        pal.ink_muted
+                    },
+                );
                 DrawTextW(
                     hdc,
                     wb.as_ptr(),
@@ -4521,7 +4717,28 @@ mod win_gui {
                     );
                 }
 
-                let (headline, subline) = if has_q {
+                let (headline, subline) = if st.searching {
+                    let sq = if st.searching_query.trim().is_empty() {
+                        query_text.trim()
+                    } else {
+                        st.searching_query.trim()
+                    };
+                    if st.lang.is_en() {
+                        (
+                            format!("Searching for \"{sq}\"..."),
+                            "Running fast background index lookup — you can type or switch filters anytime."
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            format!("正在检索「{sq}」..."),
+                            "后台高速检索中，界面保持流畅响应，可随时修改关键词或切换筛选条件。"
+                                .to_string(),
+                        )
+                    }
+                } else if has_q && !st.active_query.trim().is_empty()
+                    && query_text.trim() == st.active_query.trim()
+                {
                     if st.lang.is_en() {
                         (
                             format!("No matches for \"{}\"", query_text.trim()),
@@ -4531,6 +4748,20 @@ mod win_gui {
                         (
                             format!("未找到与「{}」匹配的文档", query_text.trim()),
                             "尝试缩短关键词、切换到「全部」分类，或点击右上角「更新索引」。".to_string(),
+                        )
+                    }
+                } else if has_q {
+                    if st.lang.is_en() {
+                        (
+                            format!("Press Enter or click Search for \"{}\"", query_text.trim()),
+                            "Type the full phrase at your own pace, then press Enter or click the blue Search button."
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            format!("按 Enter 或点击右侧「搜索」检索「{}」", query_text.trim()),
+                            "打字时不会频繁打断或卡顿，输完完整词组后按回车或点蓝色「搜索」按钮即可。"
+                                .to_string(),
                         )
                     }
                 } else if st.roots_count == 0 {
@@ -5460,6 +5691,7 @@ mod win_gui {
                 st.side_by_side,
                 st.selected_hit_idx.is_none(),
                 st.hwnd_search,
+                st.hwnd_btn_search,
                 st.hwnd_btn_rescan,
                 st.hwnd_btn_settings,
                 st.hwnd_tabs,
@@ -5492,6 +5724,7 @@ mod win_gui {
             side_by_side,
             no_sel,
             h_search,
+            h_btn_search,
             h_rescan,
             h_settings,
             tabs,
@@ -5521,6 +5754,7 @@ mod win_gui {
         };
 
         set_window_text(hwnd, if en { "WispSeek" } else { "WispSeek 轻觅" });
+        set_window_text(h_btn_search, if en { "Search" } else { "搜索" });
         set_window_text(
             h_rescan,
             match (en, scanning) {
@@ -5607,9 +5841,9 @@ mod win_gui {
         }
         layout_controls(hwnd);
         let cue = to_wide(if en {
-            "Search document content, filenames, or pinyin initials..."
+            "Type keywords and press Enter or click Search (e.g. ext:pdf budget)"
         } else {
-            "搜文档内容、文件名或拼音首字母（如 cwbb）"
+            "输入关键词后按 Enter 或点击右侧「搜索」（支持拼音首字母如 cwbb）"
         });
         SendMessageW(h_search, EM_SETCUEBANNER_VAL, 1, cue.as_ptr() as isize);
     }
@@ -7037,142 +7271,392 @@ mod win_gui {
         }
     }
 
+    fn format_query_telemetry(
+        searching: bool,
+        total_hits: usize,
+        last_ms: f64,
+        en: bool,
+    ) -> String {
+        if searching {
+            return if en {
+                "Searching...".to_string()
+            } else {
+                "搜索中...".to_string()
+            };
+        }
+        let time_str = if last_ms >= 1000.0 {
+            format!("{:.1} s", last_ms / 1000.0)
+        } else if last_ms >= 10.0 {
+            format!("{:.0} ms", last_ms)
+        } else {
+            format!("{:.1} ms", last_ms.max(0.0))
+        };
+        if en {
+            format!("{} hits · {}", format_count(total_hits), time_str)
+        } else {
+            format!("{} 项 · {}", format_count(total_hits), time_str)
+        }
+    }
+
+    unsafe fn measure_text_width_px(font: HFONT, text: &str) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let hdc = GetDC(null_mut());
+        if hdc.is_null() {
+            return (text.chars().count() as i32) * 8;
+        }
+        let old_f = SelectObject(hdc, font as HGDIOBJ);
+        let wide = to_wide(text);
+        let mut sz: SIZE = zeroed();
+        GetTextExtentPoint32W(hdc, wide.as_ptr(), (wide.len() - 1) as i32, &mut sz);
+        SelectObject(hdc, old_f);
+        ReleaseDC(null_mut(), hdc);
+        sz.cx
+    }
+
+    unsafe fn clear_search_results() {
+        let info = STATE.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let st = b.as_mut()?;
+            st.search_gen = st.search_gen.wrapping_add(1);
+            st.search_gen_atomic.store(st.search_gen, Ordering::SeqCst);
+            st.searching = false;
+            st.searching_query.clear();
+            st.hydrating_gen = 0;
+            st.pending_focus_path = None;
+            let had_hits = !st.hits.is_empty();
+            st.hits.clear();
+            st.active_query.clear();
+            st.highlight_terms.clear();
+            st.active_regex = None;
+            st.match_entries.clear();
+            st.current_match_idx = 0;
+            st.selected_hit_idx = None;
+            st.facet_ext = None;
+            st.facet_dir = None;
+            st.facet_chips.borrow_mut().clear();
+            st.hovered_facet_idx = None;
+            st.preview_req_id = st.preview_req_id.wrapping_add(1);
+            st.hovered_row = -1;
+            st.total_hits = 0;
+            st.last_query_ms = 0.0;
+            Some((st.hwnd_main, st.hwnd_list, had_hits))
+        });
+        if let Some((hm, hl, had_hits)) = info {
+            if !hl.is_null() {
+                SendMessageW(hl, LVM_SETITEMCOUNT, 0, 0);
+            }
+            if had_hits {
+                reset_preview_welcome();
+            }
+            layout_controls(hm);
+            InvalidateRect(hm, null(), 0);
+        }
+    }
+
+    /// Launches a non-blocking background search on a dedicated SQLite WAL reader connection
+    /// (Stage A: instant ranked hits with zero heavy snippet extraction on the UI thread).
     unsafe fn perform_search() {
         LOADING_MORE_HITS.store(false, Ordering::SeqCst);
-        let (hm, hwnd_list, hit_count, err_preview, was_empty_change, auto_preview) =
-            STATE.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(st) = borrow.as_mut() else {
-                    return (null_mut(), null_mut(), 0usize, None, false, false);
-                };
-                st.status_override = None;
-                let q = get_window_text(st.hwnd_search);
-                let prev_empty = st.hits.is_empty();
-                if q.trim().is_empty() {
-                    st.hits.clear();
-                    st.active_query.clear();
-                    st.highlight_terms.clear();
-                    st.active_regex = None;
-                    st.match_entries.clear();
-                    st.current_match_idx = 0;
-                    st.selected_hit_idx = None;
-                    st.facet_ext = None;
-                    st.facet_dir = None;
-                    st.facet_chips.borrow_mut().clear();
-                    st.hovered_facet_idx = None;
-                    st.preview_req_id = st.preview_req_id.wrapping_add(1);
-                    st.hovered_row = -1;
-                    st.total_hits = 0;
-                    st.last_query_ms = 0.0;
-                    return (st.hwnd_main, st.hwnd_list, 0, None, !prev_empty, false);
-                }
+        enum SearchLaunch {
+            Clear,
+            Run {
+                hm: HWND,
+                gen: u64,
+                query: String,
+                filter: Box<SearchFilter>,
+                db_path: String,
+                pending_slot: Arc<Mutex<Option<SearchPendingPayload>>>,
+                store_fallback: Arc<Mutex<Store>>,
+            },
+        }
 
-                let mut filter = build_current_filter(st);
-                filter.skip_vector_recall = true;
-                st.search_gen = st.search_gen.wrapping_add(1);
-                let cur_gen = st.search_gen;
-                st.active_query = q.clone();
-                st.active_filter = filter.clone();
-                if filter.regex_mode {
-                    st.active_regex = Some(q.trim().to_string());
-                    st.highlight_terms.clear();
-                } else {
-                    let mods = extract_inline_modifiers(&q);
-                    st.active_regex = mods.regex_pattern;
-                    st.highlight_terms = compile_query(&mods.residual_query)
-                        .map(|c| c.highlight_terms)
-                        .unwrap_or_default();
-                }
+        let plan = STATE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let st = borrow.as_mut()?;
+            st.status_override = None;
+            let q = get_window_text(st.hwnd_search);
+            if q.trim().is_empty() {
+                return Some(SearchLaunch::Clear);
+            }
 
-                let t0 = Instant::now();
-                let mut should_async_vec = false;
-                let res = st.store.lock().ok().map(|mut g| {
-                    let r = g.search_filtered(&q, PAGE_SIZE.min(MAX_GUI_HITS), 0, &filter);
-                    if r.is_ok() {
-                        let _ = g.record_query_history(&q);
-                        if matches!(filter.sort_by, SortOrder::Relevance)
-                            && !filter.name_only
-                            && !filter.regex_mode
-                            && g.semantic_config().is_some()
-                            && g.vector_stats(None).map(|(v, _)| v > 0).unwrap_or(false)
-                        {
-                            should_async_vec = true;
-                        }
-                    }
-                    r
-                });
-                st.last_query_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut filter = build_current_filter(st);
+            filter.skip_vector_recall = true;
+            filter.skip_heavy_snippets = true;
 
-                match res {
-                    Some(Ok(sr)) => {
-                        st.total_hits = sr.total;
-                        st.hits = sr.hits;
-                        st.hovered_row = -1;
-                        st.selected_hit_idx = None;
-                        let chips = crate::facets::compute_facet_chips(
-                            &st.hits,
-                            st.facet_ext.as_deref(),
-                            st.facet_dir.as_deref(),
-                            st.lang.is_en(),
-                        );
-                        *st.facet_chips.borrow_mut() = chips;
-                        st.hovered_facet_idx = None;
-                        let cnt = st.hits.len();
-                        let now_empty = cnt == 0;
-                        if should_async_vec {
-                            let bg_q = q.clone();
-                            let bg_hits = st.hits.clone();
-                            let bg_filter = filter.clone();
-                            let bg_slot = Arc::clone(&st.semantic_pending);
-                            let hm_raw = st.hwnd_main as usize;
-                            let db_path = default_db_path();
-                            let worker = worker_exe_for_gui();
-                            thread::spawn(move || {
-                                if let Ok(mut bg_store) = Store::open(&db_path) {
-                                    if let Some(w) = worker {
-                                        bg_store.set_worker_exe(w);
-                                    }
-                                    if let Ok(Some((fused, added))) = bg_store
-                                        .fuse_with_persistent_vectors(
-                                            &bg_q,
-                                            bg_hits,
-                                            PAGE_SIZE.min(MAX_GUI_HITS),
-                                            &bg_filter,
-                                        )
-                                    {
-                                        if let Ok(mut slot) = bg_slot.lock() {
-                                            *slot = Some((cur_gen, fused, added));
-                                        }
-                                        PostMessageW(hm_raw as HWND, WM_SEMANTIC_READY, 0, 0);
-                                    }
+            st.search_gen = st.search_gen.wrapping_add(1);
+            let cur_gen = st.search_gen;
+            st.search_gen_atomic.store(cur_gen, Ordering::SeqCst);
+            st.searching = true;
+            st.searching_query = q.clone();
+            st.hydrating_gen = 0;
+
+            Some(SearchLaunch::Run {
+                hm: st.hwnd_main,
+                gen: cur_gen,
+                query: q,
+                filter: Box::new(filter),
+                db_path: st.db_path_str.clone(),
+                pending_slot: Arc::clone(&st.search_pending),
+                store_fallback: Arc::clone(&st.store),
+            })
+        });
+
+        let Some(plan) = plan else {
+            return;
+        };
+
+        match plan {
+            SearchLaunch::Clear => {
+                clear_search_results();
+            }
+            SearchLaunch::Run {
+                hm,
+                gen,
+                query,
+                filter: filter_box,
+                db_path,
+                pending_slot,
+                store_fallback,
+            } => {
+                let filter = *filter_box;
+                // Immediately show "Searching..." indicator in search capsule & center area
+                layout_controls(hm);
+                InvalidateRect(hm, null(), 0);
+
+                let hm_raw = hm as usize;
+                let worker = worker_exe_for_gui();
+                thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let mut should_async_vec = false;
+
+                    let outcome = if !db_path.is_empty() && db_path != ":memory:" {
+                        match Store::open(&db_path) {
+                            Ok(mut reader) => {
+                                if let Some(w) = worker {
+                                    reader.set_worker_exe(w);
                                 }
-                            });
+                                let r = reader.search_filtered(
+                                    &query,
+                                    PAGE_SIZE.min(MAX_GUI_HITS),
+                                    0,
+                                    &filter,
+                                );
+                                if r.is_ok() {
+                                    if matches!(filter.sort_by, SortOrder::Relevance)
+                                        && !filter.name_only
+                                        && !filter.regex_mode
+                                        && reader.semantic_config().is_some()
+                                        && reader
+                                            .vector_stats(None)
+                                            .map(|(v, _)| v > 0)
+                                            .unwrap_or(false)
+                                    {
+                                        should_async_vec = true;
+                                    }
+                                    let _ = reader.record_query_history(&query);
+                                }
+                                r.map_err(|e| e.to_string())
+                            }
+                            Err(e) => Err(e.to_string()),
                         }
-                        (
-                            st.hwnd_main,
-                            st.hwnd_list,
-                            cnt,
-                            None,
-                            prev_empty != now_empty,
-                            !now_empty,
-                        )
+                    } else {
+                        store_fallback
+                            .lock()
+                            .map_err(|_| "store mutex poisoned".to_string())
+                            .and_then(|mut g| {
+                                let r = g.search_filtered(
+                                    &query,
+                                    PAGE_SIZE.min(MAX_GUI_HITS),
+                                    0,
+                                    &filter,
+                                );
+                                if r.is_ok() {
+                                    let _ = g.record_query_history(&query);
+                                }
+                                r.map_err(|e| e.to_string())
+                            })
+                    };
+
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if let Ok(mut slot) = pending_slot.lock() {
+                        *slot = Some(SearchPendingPayload {
+                            gen,
+                            query,
+                            filter,
+                            elapsed_ms,
+                            should_async_vec,
+                            result: outcome,
+                        });
                     }
-                    Some(Err(err)) => {
-                        st.hits.clear();
-                        st.total_hits = 0;
-                        st.selected_hit_idx = None;
-                        (
-                            st.hwnd_main,
-                            st.hwnd_list,
-                            0,
-                            Some((st.hwnd_preview, format!("查询语法提示：{err}"))),
-                            !prev_empty,
-                            false,
-                        )
+                    PostMessageW(hm_raw as HWND, WM_SEARCH_READY, 0, 0);
+                });
+            }
+        }
+    }
+
+    /// Applies Stage-A instant search results on the UI thread and kicks off Stage-B
+    /// viewport-first concurrent snippet hydration.
+    unsafe fn handle_search_ready() {
+        let applied = STATE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let st = borrow.as_mut()?;
+            let payload = st.search_pending.lock().ok().and_then(|mut g| g.take())?;
+            if payload.gen != st.search_gen {
+                return None;
+            }
+            st.searching = false;
+            st.searching_query.clear();
+            st.last_query_ms = payload.elapsed_ms;
+            st.active_query = payload.query.clone();
+            st.active_filter = payload.filter.clone();
+
+            if payload.filter.regex_mode {
+                st.active_regex = Some(payload.query.trim().to_string());
+                st.highlight_terms.clear();
+            } else {
+                let mods = extract_inline_modifiers(&payload.query);
+                st.active_regex = mods.regex_pattern;
+                st.highlight_terms = compile_query(&mods.residual_query)
+                    .map(|c| c.highlight_terms)
+                    .unwrap_or_default();
+            }
+
+            let prev_empty = st.hits.is_empty();
+            match payload.result {
+                Ok(sr) => {
+                    st.total_hits = sr.total;
+                    st.hits = sr.hits;
+                    st.hovered_row = -1;
+                    st.selected_hit_idx = None;
+                    let chips = crate::facets::compute_facet_chips(
+                        &st.hits,
+                        st.facet_ext.as_deref(),
+                        st.facet_dir.as_deref(),
+                        st.lang.is_en(),
+                    );
+                    *st.facet_chips.borrow_mut() = chips;
+                    st.hovered_facet_idx = None;
+                    let cnt = st.hits.len();
+                    let now_empty = cnt == 0;
+
+                    let focus_idx = st
+                        .pending_focus_path
+                        .take()
+                        .and_then(|fp| st.hits.iter().position(|h| h.path == fp))
+                        .unwrap_or(0);
+
+                    // Prepare Stage-B viewport-first snippet hydration targets
+                    let hydrate_targets: Vec<(i64, String, u64)> = if !payload.filter.name_only {
+                        st.hits
+                            .iter()
+                            .take(64)
+                            .filter(|h| h.snippet.is_empty())
+                            .map(|h| (h.id, h.path.clone(), h.mtime.to_bits()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !hydrate_targets.is_empty() {
+                        st.hydrating_gen = payload.gen;
+                    } else {
+                        st.hydrating_gen = 0;
                     }
-                    None => (st.hwnd_main, st.hwnd_list, 0, None, false, false),
+
+                    // Optional async local vector recall
+                    if payload.should_async_vec {
+                        let bg_q = payload.query.clone();
+                        let bg_hits = st.hits.clone();
+                        let bg_filter = payload.filter.clone();
+                        let bg_slot = Arc::clone(&st.semantic_pending);
+                        let hm_raw = st.hwnd_main as usize;
+                        let db_path = st.db_path_str.clone();
+                        let worker = worker_exe_for_gui();
+                        let cur_gen = payload.gen;
+                        thread::spawn(move || {
+                            if let Ok(mut bg_store) = Store::open(&db_path) {
+                                if let Some(w) = worker {
+                                    bg_store.set_worker_exe(w);
+                                }
+                                if let Ok(Some((fused, added))) = bg_store
+                                    .fuse_with_persistent_vectors(
+                                        &bg_q,
+                                        bg_hits,
+                                        PAGE_SIZE.min(MAX_GUI_HITS),
+                                        &bg_filter,
+                                    )
+                                {
+                                    if let Ok(mut slot) = bg_slot.lock() {
+                                        *slot = Some((cur_gen, fused, added));
+                                    }
+                                    PostMessageW(hm_raw as HWND, WM_SEMANTIC_READY, 0, 0);
+                                }
+                            }
+                        });
+                    }
+
+                    Some((
+                        st.hwnd_main,
+                        st.hwnd_list,
+                        cnt,
+                        focus_idx,
+                        None::<(HWND, String)>,
+                        prev_empty != now_empty,
+                        !now_empty,
+                        payload.gen,
+                        hydrate_targets,
+                        st.highlight_terms.clone(),
+                        st.active_regex.clone(),
+                        Arc::clone(&st.search_gen_atomic),
+                        Arc::clone(&st.snippet_updates),
+                        Arc::clone(&st.snippet_text_cache),
+                    ))
                 }
-            });
+                Err(err) => {
+                    st.hits.clear();
+                    st.total_hits = 0;
+                    st.selected_hit_idx = None;
+                    st.hydrating_gen = 0;
+                    Some((
+                        st.hwnd_main,
+                        st.hwnd_list,
+                        0,
+                        0,
+                        Some((st.hwnd_preview, format!("查询语法提示：{err}"))),
+                        !prev_empty,
+                        false,
+                        payload.gen,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        Arc::clone(&st.search_gen_atomic),
+                        Arc::clone(&st.snippet_updates),
+                        Arc::clone(&st.snippet_text_cache),
+                    ))
+                }
+            }
+        });
+
+        let Some((
+            hm,
+            hwnd_list,
+            hit_count,
+            focus_idx,
+            err_preview,
+            was_empty_change,
+            auto_preview,
+            gen,
+            hydrate_targets,
+            terms,
+            active_regex,
+            gen_atomic,
+            updates_slot,
+            text_cache,
+        )) = applied
+        else {
+            return;
+        };
 
         if !hwnd_list.is_null() {
             SendMessageW(hwnd_list, LVM_SETITEMCOUNT, hit_count, 0);
@@ -7180,17 +7664,17 @@ mod win_gui {
         if let Some((hp, msg)) = err_preview {
             set_window_text(hp, &msg);
         }
-
         if !hm.is_null() {
             layout_controls(hm);
-            if auto_preview {
+            if auto_preview && focus_idx < hit_count {
                 if !hwnd_list.is_null() {
                     let mut lv: LVITEMW = zeroed();
                     lv.stateMask = LVIS_SELECTED;
                     lv.state = LVIS_SELECTED;
-                    SendMessageW(hwnd_list, 0x102B, 0, &lv as *const _ as isize);
+                    SendMessageW(hwnd_list, 0x102B, focus_idx, &lv as *const _ as isize);
+                    SendMessageW(hwnd_list, LVM_ENSUREVISIBLE_MSG, focus_idx, 0);
                 }
-                show_preview_for_index(0);
+                show_preview_for_index(focus_idx);
             } else if was_empty_change {
                 reset_preview_welcome();
             }
@@ -7199,13 +7683,244 @@ mod win_gui {
             }
             InvalidateRect(hm, null(), 0);
         }
+
+        if !hydrate_targets.is_empty() {
+            spawn_snippet_hydrator(
+                hm,
+                gen,
+                hydrate_targets,
+                terms,
+                active_regex,
+                gen_atomic,
+                updates_slot,
+                text_cache,
+            );
+        }
     }
 
-    /// Loads the next 200 virtual rows seamlessly when scrolling near the end of loaded results.
-    unsafe fn load_more_hits() {
-        let fetched = STATE.with(|cell| {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn spawn_snippet_hydrator(
+        hm: HWND,
+        gen: u64,
+        targets: Vec<(i64, String, u64)>,
+        terms: Vec<String>,
+        active_regex: Option<String>,
+        gen_atomic: Arc<AtomicU64>,
+        updates_slot: Arc<Mutex<Vec<SnippetUpdate>>>,
+        text_cache: SnippetTextCache,
+    ) {
+        let hm_raw = hm as usize;
+        let worker_exe = worker_exe_for_gui();
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(targets)));
+        let worker_count = 3usize;
+
+        for _ in 0..worker_count {
+            let q = Arc::clone(&queue);
+            let terms_c = terms.clone();
+            let regex_c = active_regex.clone();
+            let gen_c = Arc::clone(&gen_atomic);
+            let upd_c = Arc::clone(&updates_slot);
+            let cache_c = Arc::clone(&text_cache);
+            let exe_c = worker_exe.clone();
+
+            thread::spawn(move || {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                loop {
+                    if gen_c.load(Ordering::SeqCst) != gen {
+                        break;
+                    }
+                    let next = q.lock().ok().and_then(|mut dq| dq.pop_front());
+                    let Some((file_id, path, mtime_bits)) = next else {
+                        break;
+                    };
+
+                    // 1. Check bounded 64-entry / 4MB snippet text cache first (0ms hit!)
+                    let cached = cache_c.lock().ok().and_then(|c| {
+                        c.iter()
+                            .find(|(p, mt, _, _)| p == &path && *mt == mtime_bits)
+                            .map(|(_, _, txt, trunc)| (txt.clone(), *trunc))
+                    });
+
+                    let extracted = if let Some(pair) = cached {
+                        Some(pair)
+                    } else {
+                        let res = extract_snippet_source_text(
+                            Path::new(&path),
+                            exe_c.as_deref(),
+                            std::time::Duration::from_secs(6),
+                        );
+                        if let Some((ref txt, trunc)) = res {
+                            if let Ok(mut c) = cache_c.lock() {
+                                c.retain(|(p, _, _, _)| p != &path);
+                                c.push((path.clone(), mtime_bits, txt.clone(), trunc));
+                                // Bound to 64 entries / ~4 MiB total
+                                while c.len() > 64
+                                    || c.iter().map(|e| e.2.len()).sum::<usize>() > 4 * 1024 * 1024
+                                {
+                                    if c.len() <= 1 {
+                                        break;
+                                    }
+                                    c.remove(0);
+                                }
+                            }
+                        }
+                        res
+                    };
+
+                    if gen_c.load(Ordering::SeqCst) != gen {
+                        break;
+                    }
+
+                    let outcome = match extracted {
+                        Some((txt, trunc)) => hydrate_snippet_from_text(
+                            Path::new(&path),
+                            &txt,
+                            trunc,
+                            &terms_c,
+                            regex_c.as_deref(),
+                        ),
+                        None => {
+                            let fname = Path::new(&path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&path);
+                            if !terms_c.is_empty()
+                                && (wispseek::tokenizer::contains_any_whole_term(fname, &terms_c)
+                                    || wispseek::tokenizer::contains_any_whole_term(
+                                        &path, &terms_c,
+                                    ))
+                            {
+                                SnippetHydration::FilenameOnly(format!("[文件名匹配] {fname}"))
+                            } else {
+                                SnippetHydration::Empty
+                            }
+                        }
+                    };
+
+                    if let Ok(mut u) = upd_c.lock() {
+                        u.push(SnippetUpdate {
+                            gen,
+                            file_id,
+                            path,
+                            outcome,
+                        });
+                    }
+                    PostMessageW(hm_raw as HWND, WM_SNIPPET_READY, 0, 0);
+                }
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            });
+        }
+    }
+
+    unsafe fn handle_snippet_ready() {
+        let work = STATE.with(|cell| {
             let mut b = cell.borrow_mut();
             let st = b.as_mut()?;
+            let batch: Vec<SnippetUpdate> = st
+                .snippet_updates
+                .lock()
+                .ok()
+                .map(|mut u| std::mem::take(&mut *u))
+                .unwrap_or_default();
+            if batch.is_empty() {
+                return None;
+            }
+            let cur_gen = st.search_gen;
+            let mut redraw_rows: Vec<usize> = Vec::new();
+            let mut removed_any = false;
+            let mut sel_invalidated = false;
+
+            for upd in batch {
+                if upd.gen != cur_gen {
+                    continue;
+                }
+                let Some(pos) = st
+                    .hits
+                    .iter()
+                    .position(|h| h.id == upd.file_id && h.path == upd.path)
+                else {
+                    continue;
+                };
+                match upd.outcome {
+                    SnippetHydration::Matched(s) | SnippetHydration::FilenameOnly(s) => {
+                        st.hits[pos].snippet = s;
+                        redraw_rows.push(pos);
+                    }
+                    SnippetHydration::FalsePositive => {
+                        // Filter out legacy-index cross-punctuation false positive cleanly.
+                        st.hits.remove(pos);
+                        st.total_hits = st.total_hits.saturating_sub(1);
+                        removed_any = true;
+                        if let Some(sel) = st.selected_hit_idx {
+                            if sel == pos {
+                                st.selected_hit_idx = if st.hits.is_empty() {
+                                    None
+                                } else {
+                                    Some(pos.min(st.hits.len() - 1))
+                                };
+                                sel_invalidated = true;
+                            } else if sel > pos {
+                                st.selected_hit_idx = Some(sel - 1);
+                            }
+                        }
+                    }
+                    SnippetHydration::Empty => {
+                        redraw_rows.push(pos);
+                    }
+                }
+            }
+
+            if !st.hits.iter().take(64).any(|h| h.snippet.is_empty()) {
+                st.hydrating_gen = 0;
+            }
+
+            Some((
+                st.hwnd_main,
+                st.hwnd_list,
+                st.hits.len(),
+                st.selected_hit_idx,
+                redraw_rows,
+                removed_any,
+                sel_invalidated,
+            ))
+        });
+
+        let Some((hm, hl, new_len, new_sel, redraw_rows, removed_any, sel_invalidated)) = work
+        else {
+            return;
+        };
+
+        if removed_any {
+            if !hl.is_null() {
+                SendMessageW(
+                    hl,
+                    LVM_SETITEMCOUNT,
+                    new_len,
+                    LVSICF_NOINVALIDATEALL_NOSCROLL,
+                );
+                InvalidateRect(hl, null(), 0);
+            }
+            if new_len == 0 {
+                layout_controls(hm);
+                reset_preview_welcome();
+            } else if sel_invalidated {
+                if let Some(s) = new_sel {
+                    show_preview_for_index(s);
+                }
+            }
+            InvalidateRect(hm, null(), 0);
+        } else if !hl.is_null() {
+            for r in redraw_rows {
+                SendMessageW(hl, LVM_REDRAWITEMS_MSG, r, r as isize);
+            }
+        }
+    }
+
+    /// Loads the next 200 virtual rows asynchronously on a background WAL reader thread.
+    unsafe fn load_more_hits() {
+        let job = STATE.with(|cell| {
+            let b = cell.borrow();
+            let st = b.as_ref()?;
             let offset = st.hits.len();
             if st.active_query.trim().is_empty() || offset >= st.total_hits.min(MAX_GUI_HITS) {
                 return None;
@@ -7214,25 +7929,131 @@ mod win_gui {
             if remaining == 0 {
                 return None;
             }
-            let res = st.store.lock().ok().and_then(|g| {
-                g.search_filtered(&st.active_query, remaining, offset, &st.active_filter)
+            let mut filter = st.active_filter.clone();
+            filter.skip_vector_recall = true;
+            filter.skip_heavy_snippets = true;
+            Some((
+                st.hwnd_main,
+                st.search_gen,
+                offset,
+                remaining,
+                st.active_query.clone(),
+                filter,
+                st.db_path_str.clone(),
+                Arc::clone(&st.load_more_pending),
+                Arc::clone(&st.store),
+            ))
+        });
+
+        let Some((hm, gen, offset, remaining, query, filter, db_path, slot, store_fallback)) = job
+        else {
+            LOADING_MORE_HITS.store(false, Ordering::SeqCst);
+            return;
+        };
+
+        let hm_raw = hm as usize;
+        let worker = worker_exe_for_gui();
+        thread::spawn(move || {
+            let hits = if !db_path.is_empty() && db_path != ":memory:" {
+                Store::open(&db_path)
                     .ok()
-            })?;
-            if res.hits.is_empty() {
+                    .and_then(|mut r| {
+                        if let Some(w) = worker {
+                            r.set_worker_exe(w);
+                        }
+                        r.search_filtered(&query, remaining, offset, &filter).ok()
+                    })
+                    .map(|sr| sr.hits)
+                    .unwrap_or_default()
+            } else {
+                store_fallback
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.search_filtered(&query, remaining, offset, &filter).ok())
+                    .map(|sr| sr.hits)
+                    .unwrap_or_default()
+            };
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(LoadMorePayload { gen, offset, hits });
+            }
+            PostMessageW(hm_raw as HWND, WM_LOAD_MORE_READY, 0, 0);
+        });
+    }
+
+    unsafe fn handle_load_more_ready() {
+        LOADING_MORE_HITS.store(false, Ordering::SeqCst);
+        let applied = STATE.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let st = b.as_mut()?;
+            let payload = st
+                .load_more_pending
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())?;
+            if payload.gen != st.search_gen || payload.offset != st.hits.len() {
+                return None;
+            }
+            if payload.hits.is_empty() {
                 st.total_hits = st.hits.len();
                 return None;
             }
-            st.hits.extend(res.hits);
-            Some((st.hwnd_list, st.hits.len()))
+            let hydrate_targets: Vec<(i64, String, u64)> = if !st.active_filter.name_only {
+                payload
+                    .hits
+                    .iter()
+                    .take(32)
+                    .filter(|h| h.snippet.is_empty())
+                    .map(|h| (h.id, h.path.clone(), h.mtime.to_bits()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            st.hits.extend(payload.hits);
+            Some((
+                st.hwnd_main,
+                st.hwnd_list,
+                st.hits.len(),
+                payload.gen,
+                hydrate_targets,
+                st.highlight_terms.clone(),
+                st.active_regex.clone(),
+                Arc::clone(&st.search_gen_atomic),
+                Arc::clone(&st.snippet_updates),
+                Arc::clone(&st.snippet_text_cache),
+            ))
         });
-        LOADING_MORE_HITS.store(false, Ordering::SeqCst);
-        if let Some((hl, new_len)) = fetched {
+
+        if let Some((
+            hm,
+            hl,
+            new_len,
+            gen,
+            hydrate_targets,
+            terms,
+            active_regex,
+            gen_atomic,
+            updates_slot,
+            text_cache,
+        )) = applied
+        {
             if !hl.is_null() {
                 SendMessageW(
                     hl,
                     LVM_SETITEMCOUNT,
                     new_len,
                     LVSICF_NOINVALIDATEALL_NOSCROLL,
+                );
+            }
+            if !hydrate_targets.is_empty() {
+                spawn_snippet_hydrator(
+                    hm,
+                    gen,
+                    hydrate_targets,
+                    terms,
+                    active_regex,
+                    gen_atomic,
+                    updates_slot,
+                    text_cache,
                 );
             }
         }
@@ -11520,17 +12341,14 @@ mod win_gui {
                         }
                         SetFocus(h_search);
                     }
-                    perform_search();
                     if !act.path.is_empty() {
-                        let found_idx = STATE.with(|c| {
-                            c.borrow()
-                                .as_ref()
-                                .and_then(|s| s.hits.iter().position(|h| h.path == act.path))
+                        STATE.with(|c| {
+                            if let Some(st) = c.borrow_mut().as_mut() {
+                                st.pending_focus_path = Some(act.path.clone());
+                            }
                         });
-                        if let Some(idx) = found_idx {
-                            show_preview_for_index(idx);
-                        }
                     }
+                    perform_search();
                 }
                 0
             }
@@ -11620,8 +12438,20 @@ mod win_gui {
                 handle_preview_ready();
                 0
             }
+            WM_SEARCH_READY => {
+                handle_search_ready();
+                0
+            }
+            WM_SNIPPET_READY => {
+                handle_snippet_ready();
+                0
+            }
             WM_LOAD_MORE_HITS => {
                 load_more_hits();
+                0
+            }
+            WM_LOAD_MORE_READY => {
+                handle_load_more_ready();
                 0
             }
             WM_SCAN_PROGRESS => {
@@ -11657,7 +12487,14 @@ mod win_gui {
                         .filter(|s| !s.is_empty())
                 });
                 refresh_index_counts();
-                perform_search();
+                let had_active = STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .is_some_and(|s| !s.active_query.trim().is_empty())
+                });
+                if had_active {
+                    perform_search();
+                }
                 if done_msg.is_some() {
                     set_status_override(done_msg);
                 }
@@ -11728,8 +12565,18 @@ mod win_gui {
 
                 match id {
                     ID_SEARCH_EDIT if code == EN_CHANGE as usize => {
-                        layout_controls(hwnd);
-                        SetTimer(hwnd, TIMER_DEBOUNCE, 140, None);
+                        let q_now = STATE
+                            .with(|c| c.borrow().as_ref().map(|s| get_window_text(s.hwnd_search)))
+                            .unwrap_or_default();
+                        if q_now.trim().is_empty() {
+                            clear_search_results();
+                        } else {
+                            layout_controls(hwnd);
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    ID_BTN_SEARCH => {
+                        perform_search();
                     }
                     ID_PREVIEW_FIND_EDIT if code == EN_CHANGE as usize => {
                         let q_in = STATE.with(|c| {

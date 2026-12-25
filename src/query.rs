@@ -526,7 +526,20 @@ fn render_positive(node: &AstNode) -> Result<Option<String>, QueryError> {
             if toks.is_empty() {
                 return Ok(None);
             }
-            let suffix = if is_prefix { "*" } else { "" };
+            // For 3+ char CJK proper nouns whose trailing character was not merged into a 2-char
+            // lexicon word (e.g. `丹东港` -> `["丹", "东", "港"]`), allow trailing FTS5 prefix
+            // (`"丹 东 港*"`) so it also recalls compound continuations like `丹东港口有限公司`
+            // (`["丹", "东", "港口"]`) while keeping 2-char terms (`年会` -> `"年 会"`) exact.
+            let cjk_tail_prefix = !is_prefix
+                && raw.chars().count() >= 3
+                && raw.chars().all(crate::tokenizer::is_cjk)
+                && toks.len() >= 2
+                && toks.last().is_some_and(|t| t.chars().count() == 1);
+            let suffix = if is_prefix || cjk_tail_prefix {
+                "*"
+            } else {
+                ""
+            };
             if toks.len() == 1 {
                 Ok(Some(format!("\"{}\"{suffix}", escape_fts_token(&toks[0]))))
             } else {
@@ -576,14 +589,19 @@ fn flatten_and<'a>(node: &'a AstNode, out: &mut Vec<&'a AstNode>) {
 fn collect_highlight_terms(node: &AstNode, out: &mut Vec<String>) {
     match node {
         AstNode::Term { text, .. } => {
-            let trimmed = text.trim();
+            let trimmed = text.trim().trim_end_matches('*').trim();
             if !trimmed.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
                 out.push(trimmed.to_string());
             }
-            for tok in tokenize(trimmed) {
-                if !out.iter().any(|x| x.eq_ignore_ascii_case(&tok)) {
-                    out.push(tok);
-                }
+            // Keep whole user-entered phrases intact (never push split single CJK characters
+            // like "年"/"会" or "丹"/"东"/"港" into highlight slots). Only add a simplified
+            // regional phrase equivalent if normalization maps to a distinct whole phrase.
+            let norm = crate::tokenizer::normalize_cjk_phrases(trimmed);
+            if norm != trimmed
+                && !norm.is_empty()
+                && !out.iter().any(|x| x.eq_ignore_ascii_case(&norm))
+            {
+                out.push(norm.into_owned());
             }
         }
         AstNode::And(l, r) | AstNode::Or(l, r) => {
