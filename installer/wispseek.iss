@@ -2,7 +2,7 @@
 ; Clean per-user/system install with residue-free uninstaller (M6-1).
 
 #define AppName "WispSeek"
-#define AppVersion "0.3.3"
+#define AppVersion "0.3.4"
 #define AppPublisher "WispSeek Open Source"
 #define AppExeGui "wispseek-gui.exe"
 #define AppExeCli "wispseek.exe"
@@ -74,4 +74,14 @@ Filename: "{app}\{#AppExeGui}"; Parameters: "--cleanup-old"; Flags: nowait runas
 function IsAutoUpdateMode: Boolean;
 begin
   Result := ExpandConstant('{param:WISPSEEK_AUTOUPDATE|0}') = '1';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill.exe', '/F /IM wispseek-gui.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM wispseek.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(250);
+  Result := '';
 end;

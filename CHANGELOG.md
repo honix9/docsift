@@ -5,6 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.4] — 2026-12-25 (Non-Blocking Async Two-Phase Search, Explicit Search Button & Chinese Whole-Word Precision)
+
+### Added
+- **Explicit Apple System Blue「搜索」Primary Button (`main.rs`)**:
+  - Replaced auto-search-on-keystroke debounce with an explicit blue `搜索` button beside the search capsule (press `Enter` or click `搜索` to execute; clearing input returns immediately to the welcome screen; clicking category/filter/facet controls re-runs the active search). Friendly for deliberate / slow Chinese IME typing without premature mid-word searches.
+- **Two-Phase Non-Blocking Async Search & Scroll-Driven Snippet Hydration (`src/index.rs`, `main.rs`)**:
+  - Moved `perform_search()` and `load_more_hits()` completely off the Win32 UI thread onto dedicated SQLite WAL reader connections with generation-based cancellation (`search_gen`), eliminating UI freezes and `(未响应)` even while full-disk indexing writes concurrently.
+  - Added `SearchFilter.skip_heavy_snippets` so Stage-A FTS5 lookup returns ranked Top-200 hits in **milliseconds** instead of spawning 200 sequential PDF/Office subprocesses synchronously.
+  - Added Stage-B viewport-first 3-worker concurrent snippet hydration with a bounded 64-entry / 4 MiB `(path, mtime)` LRU cache, live per-row repaint (`LVM_REDRAWITEMS`), and on-demand hydration when scrolling directly to rows 65..200+.
+- **Live Searching Status & Dynamic Unclipped Result Telemetry (`main.rs`)**:
+  - Displays Apple Blue `搜索中...` inside the search capsule and `正在检索「xxx」...` in the empty stage while a search is running, plus `正在提取命中片段...` on pending result cards.
+  - Replaced the hardcoded `108 dip` telemetry width with dynamic `GetTextExtentPoint32W` measurement synced with the search edit box right margin, and smart `ms` / `s` units so large hit counts (`12,345 项 · 42 ms`) are never clipped even at minimum window width (840px).
+
+### Fixed
+- **Chinese Whole-Word Precision & Highlight Purity (`src/tokenizer.rs`, `src/query.rs`, `src/index.rs`)**:
+  - Fixed `collect_highlight_terms` to preserve whole user-entered phrases (`年会`, `丹东港`) instead of pushing split single CJK characters into multi-color highlight slots—eliminating single-character rainbow confetti and unrelated lone-character snippet highlights.
+  - Added a lightweight CJK clause-break barrier (`xbk`) in `fts_tokens` / `filename_fts_tokens` whenever CJK runs are separated by punctuation, brackets, whitespace, or newlines, preventing false phrase bridges such as `2025年，会上` matching `年会`.
+  - Enabled trailing FTS5 prefix on 3+ char CJK proper nouns ending in an unmerged single char (`丹东港` → `"丹 东 港*"`) so compound continuations like `丹东港口有限公司` recall cleanly without matching unrelated `辽宁港口`.
+  - Preserved `TOKENIZER_VERSION = "nfkc-cjk-seg-v2"` so large existing indexes are **not** forced to rebuild on upgrade, while Stage-B `SnippetHydration::FalsePositive` automatically filters legacy cross-punctuation noise rows on the fly.
+
+---
+
 ## [0.3.3] — 2026-12-25 (Cross-Format Document Diff, 10-Second Onboarding, Facet Chips & Preview Ctrl+F)
 
 ### Added

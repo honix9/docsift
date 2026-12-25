@@ -171,6 +171,7 @@ mod win_gui {
     const WM_SEARCH_READY: u32 = WM_APP + 11;
     const WM_SNIPPET_READY: u32 = WM_APP + 12;
     const WM_LOAD_MORE_READY: u32 = WM_APP + 13;
+    const WM_HYDRATE_VISIBLE: u32 = WM_APP + 14;
     const LVM_REDRAWITEMS_MSG: u32 = 0x1015;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const LVM_ENSUREVISIBLE_MSG: u32 = 0x1013;
@@ -621,6 +622,8 @@ mod win_gui {
         search_pending: Arc<Mutex<Option<SearchPendingPayload>>>,
         snippet_updates: Arc<Mutex<Vec<SnippetUpdate>>>,
         snippet_text_cache: SnippetTextCache,
+        hydrated_ids: std::collections::HashSet<i64>,
+        hydrate_anchor_row: usize,
         load_more_pending: Arc<Mutex<Option<LoadMorePayload>>>,
         pending_focus_path: Option<String>,
         db_path_str: String,
@@ -723,6 +726,7 @@ mod win_gui {
     static ORIG_BTN_PROC: AtomicUsize = AtomicUsize::new(0);
     static ORIG_PREVIEW_PROC: AtomicUsize = AtomicUsize::new(0);
     static LOADING_MORE_HITS: AtomicBool = AtomicBool::new(false);
+    static HYDRATE_VISIBLE_POSTED: AtomicBool = AtomicBool::new(false);
 
     const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
     const MK_CONTROL_FLAG: usize = 0x0008;
@@ -1864,6 +1868,8 @@ mod win_gui {
                     search_pending: Arc::new(Mutex::new(None)),
                     snippet_updates: Arc::new(Mutex::new(Vec::new())),
                     snippet_text_cache: Arc::new(Mutex::new(Vec::new())),
+                    hydrated_ids: std::collections::HashSet::new(),
+                    hydrate_anchor_row: 0,
                     load_more_pending: Arc::new(Mutex::new(None)),
                     pending_focus_path: None,
                     db_path_str: db_path.to_string_lossy().into_owned(),
@@ -2559,14 +2565,30 @@ mod win_gui {
             CDDS_ITEMPREPAINT => {
                 let row = nmcd.dwItemSpec;
                 let row_data = STATE.with(|c| {
-                    let Ok(b) = c.try_borrow() else {
+                    let Ok(mut b) = c.try_borrow_mut() else {
                         return None;
                     };
-                    let st = b.as_ref()?;
+                    let st = b.as_mut()?;
                     let hit = st.hits.get(row)?.clone();
                     let need_more = row + 40 >= st.hits.len()
                         && st.hits.len() < st.total_hits.min(MAX_GUI_HITS);
-                    let is_hydrating = st.hydrating_gen == st.search_gen && st.hydrating_gen > 0;
+                    let need_hydrate_row = !st.active_filter.name_only
+                        && hit.snippet.is_empty()
+                        && !st.hydrated_ids.contains(&hit.id)
+                        && matches!(
+                            route_extractor(Path::new(&hit.path)),
+                            Some(
+                                ExtractorKind::Text
+                                    | ExtractorKind::Office
+                                    | ExtractorKind::Pdf
+                                    | ExtractorKind::Archive
+                            )
+                        );
+                    if need_hydrate_row {
+                        st.hydrate_anchor_row = row;
+                    }
+                    let is_hydrating = (st.hydrating_gen == st.search_gen && st.hydrating_gen > 0)
+                        || need_hydrate_row;
                     Some((
                         hit,
                         st.highlight_terms.clone(),
@@ -2576,6 +2598,7 @@ mod win_gui {
                         st.hwnd_list,
                         st.hwnd_main,
                         need_more,
+                        need_hydrate_row,
                         is_hydrating,
                         st.lang.is_en(),
                         st.dpi,
@@ -2595,6 +2618,7 @@ mod win_gui {
                     hwnd_list,
                     hwnd_main,
                     need_more,
+                    need_hydrate_row,
                     is_hydrating,
                     en,
                     dpi,
@@ -2607,6 +2631,13 @@ mod win_gui {
                 else {
                     return CDRF_DODEFAULT as LRESULT;
                 };
+                if need_hydrate_row
+                    && HYDRATE_VISIBLE_POSTED
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    PostMessageW(hwnd_main, WM_HYDRATE_VISIBLE, 0, 0);
+                }
                 if need_more
                     && LOADING_MORE_HITS
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
@@ -7324,6 +7355,7 @@ mod win_gui {
             st.searching = false;
             st.searching_query.clear();
             st.hydrating_gen = 0;
+            st.hydrated_ids.clear();
             st.pending_focus_path = None;
             let had_hits = !st.hits.is_empty();
             st.hits.clear();
@@ -7548,13 +7580,15 @@ mod win_gui {
                         .unwrap_or(0);
 
                     // Prepare Stage-B viewport-first snippet hydration targets
+                    st.hydrated_ids.clear();
                     let hydrate_targets: Vec<(i64, String, u64)> = if !payload.filter.name_only {
-                        st.hits
-                            .iter()
-                            .take(64)
-                            .filter(|h| h.snippet.is_empty())
-                            .map(|h| (h.id, h.path.clone(), h.mtime.to_bits()))
-                            .collect()
+                        let mut targets = Vec::new();
+                        for h in st.hits.iter().take(64) {
+                            if h.snippet.is_empty() && st.hydrated_ids.insert(h.id) {
+                                targets.push((h.id, h.path.clone(), h.mtime.to_bits()));
+                            }
+                        }
+                        targets
                     } else {
                         Vec::new()
                     };
@@ -7998,13 +8032,13 @@ mod win_gui {
                 return None;
             }
             let hydrate_targets: Vec<(i64, String, u64)> = if !st.active_filter.name_only {
-                payload
-                    .hits
-                    .iter()
-                    .take(32)
-                    .filter(|h| h.snippet.is_empty())
-                    .map(|h| (h.id, h.path.clone(), h.mtime.to_bits()))
-                    .collect()
+                let mut targets = Vec::new();
+                for h in payload.hits.iter().take(32) {
+                    if h.snippet.is_empty() && st.hydrated_ids.insert(h.id) {
+                        targets.push((h.id, h.path.clone(), h.mtime.to_bits()));
+                    }
+                }
+                targets
             } else {
                 Vec::new()
             };
@@ -8056,6 +8090,68 @@ mod win_gui {
                     text_cache,
                 );
             }
+        }
+    }
+
+    /// Hydrates a window of unhydrated document rows around the user's current scroll viewport
+    /// so jumping straight to rows 65..200+ seamlessly fills matched snippets on demand.
+    unsafe fn handle_hydrate_visible() {
+        HYDRATE_VISIBLE_POSTED.store(false, Ordering::SeqCst);
+        let plan = STATE.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let st = b.as_mut()?;
+            if st.active_filter.name_only || st.hits.is_empty() {
+                return None;
+            }
+            let anchor = st.hydrate_anchor_row.min(st.hits.len().saturating_sub(1));
+            let lo = anchor.saturating_sub(4);
+            let hi = (anchor + 16).min(st.hits.len());
+            let mut targets = Vec::new();
+            for h in &st.hits[lo..hi] {
+                if h.snippet.is_empty()
+                    && matches!(
+                        route_extractor(Path::new(&h.path)),
+                        Some(
+                            ExtractorKind::Text
+                                | ExtractorKind::Office
+                                | ExtractorKind::Pdf
+                                | ExtractorKind::Archive
+                        )
+                    )
+                    && st.hydrated_ids.insert(h.id)
+                {
+                    targets.push((h.id, h.path.clone(), h.mtime.to_bits()));
+                }
+            }
+            if targets.is_empty() {
+                return None;
+            }
+            st.hydrating_gen = st.search_gen;
+            Some((
+                st.hwnd_main,
+                st.search_gen,
+                targets,
+                st.highlight_terms.clone(),
+                st.active_regex.clone(),
+                Arc::clone(&st.search_gen_atomic),
+                Arc::clone(&st.snippet_updates),
+                Arc::clone(&st.snippet_text_cache),
+            ))
+        });
+
+        if let Some((hm, gen, targets, terms, active_regex, gen_atomic, updates_slot, text_cache)) =
+            plan
+        {
+            spawn_snippet_hydrator(
+                hm,
+                gen,
+                targets,
+                terms,
+                active_regex,
+                gen_atomic,
+                updates_slot,
+                text_cache,
+            );
         }
     }
 
@@ -12452,6 +12548,10 @@ mod win_gui {
             }
             WM_LOAD_MORE_READY => {
                 handle_load_more_ready();
+                0
+            }
+            WM_HYDRATE_VISIBLE => {
+                handle_hydrate_visible();
                 0
             }
             WM_SCAN_PROGRESS => {
