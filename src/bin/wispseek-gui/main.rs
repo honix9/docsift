@@ -9949,7 +9949,7 @@ mod win_gui {
             if idxs.len() >= 2 {
                 let p1 = st.hits.get(idxs[0]).map(|h| PathBuf::from(&h.path));
                 let p2 = st.hits.get(idxs[1]).map(|h| PathBuf::from(&h.path));
-                return Some((p1, p2, dark, en, dpi));
+                return Some((p1, p2, Vec::new(), dark, en, dpi));
             }
             let primary = idxs
                 .first()
@@ -9957,15 +9957,19 @@ mod win_gui {
                 .or(st.selected_hit_idx)
                 .and_then(|i| st.hits.get(i))
                 .map(|h| PathBuf::from(&h.path));
-            let suggested = primary.as_ref().and_then(|p| {
-                let candidates: Vec<PathBuf> =
-                    st.hits.iter().map(|h| PathBuf::from(&h.path)).collect();
-                wispseek::diff::suggest_counterpart_version(p, &candidates)
-            });
-            Some((primary, suggested, dark, en, dpi))
+            // Do NOT scan sibling directories synchronously on the UI thread;
+            // pass current hit paths and let the Diff window resolve suggestions asynchronously.
+            let candidates: Vec<PathBuf> = if primary.is_some() {
+                st.hits.iter().map(|h| PathBuf::from(&h.path)).collect()
+            } else {
+                Vec::new()
+            };
+            Some((primary, None, candidates, dark, en, dpi))
         });
-        if let Some((left, right, dark, en, dpi)) = info {
-            crate::diff_ui::open_diff_window(hwnd, left, right, dark, en, dpi);
+        if let Some((left, right, candidates, dark, en, dpi)) = info {
+            crate::diff_ui::open_diff_window_with_candidates(
+                hwnd, left, right, candidates, dark, en, dpi,
+            );
         }
     }
 

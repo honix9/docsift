@@ -1361,12 +1361,13 @@ pub fn suggest_counterpart_version(target: &Path, candidates: &[PathBuf]) -> Opt
     if let Some(parent) = target.parent() {
         if let Ok(rd) = std::fs::read_dir(parent) {
             for entry in rd.flatten().take(200) {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
                 let p = entry.path();
-                if p.is_file() {
-                    let key = p.to_string_lossy().to_ascii_lowercase();
-                    if seen.insert(key) {
-                        pool.push(p);
-                    }
+                let key = p.to_string_lossy().to_ascii_lowercase();
+                if seen.insert(key) {
+                    pool.push(p);
                 }
             }
         }

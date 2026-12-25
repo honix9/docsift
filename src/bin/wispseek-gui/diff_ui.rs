@@ -19,7 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentExPointW,
     GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, RedrawWindow, SelectObject, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER,
+    SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_NORMAL,
     FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN, RDW_ERASE,
     RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
@@ -47,8 +47,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use wispseek::diff::{
-    diff_extracted_docs, extract_document_for_diff, DiffOptions, DiffReport, DiffRowKind,
-    DisplayItem, ExtractedDoc, DEFAULT_DIFF_MAX_BYTES,
+    diff_extracted_docs, extract_document_for_diff, suggest_counterpart_version, DiffOptions,
+    DiffReport, DiffRowKind, DisplayItem, ExtractedDoc, DEFAULT_DIFF_MAX_BYTES,
 };
 
 use crate::gfx::Gdip;
@@ -249,8 +249,10 @@ struct LayoutBlock {
 
 struct AsyncLoadResult {
     generation: u64,
+    resolved_right_path: Option<PathBuf>,
     left_doc: Result<Option<ExtractedDoc>, String>,
     right_doc: Result<Option<ExtractedDoc>, String>,
+    report: Option<DiffReport>,
 }
 
 struct DiffWindowState {
@@ -269,6 +271,7 @@ struct DiffWindowState {
 
     left_path: Option<PathBuf>,
     right_path: Option<PathBuf>,
+    suggest_candidates: Vec<PathBuf>,
     left_doc: Option<ExtractedDoc>,
     right_doc: Option<ExtractedDoc>,
     report: Option<DiffReport>,
@@ -311,6 +314,13 @@ struct DiffWindowState {
 
 thread_local! {
     static DIFF_STATE: RefCell<Option<DiffWindowState>> = const { RefCell::new(None) };
+    static DIFF_GDIP_CACHE: RefCell<Option<Gdip>> = const { RefCell::new(None) };
+}
+
+unsafe fn take_or_init_diff_gdip() -> Option<Gdip> {
+    DIFF_GDIP_CACHE
+        .with(|c| c.borrow_mut().take())
+        .or_else(|| Gdip::init())
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -405,6 +415,21 @@ pub unsafe fn open_diff_window(
     en: bool,
     dpi: i32,
 ) {
+    open_diff_window_with_candidates(owner, left_path, right_path, Vec::new(), dark_mode, en, dpi);
+}
+
+/// Opens or updates the Diff window immediately without blocking the UI thread,
+/// optionally resolving a suggested counterpart version from `suggest_candidates`
+/// in the background when `right_path` is `None`.
+pub unsafe fn open_diff_window_with_candidates(
+    owner: HWND,
+    left_path: Option<PathBuf>,
+    right_path: Option<PathBuf>,
+    suggest_candidates: Vec<PathBuf>,
+    dark_mode: bool,
+    en: bool,
+    dpi: i32,
+) {
     let existing = DIFF_STATE.with(|c| {
         c.borrow()
             .as_ref()
@@ -424,12 +449,18 @@ pub unsafe fn open_diff_window(
                 if right_path.is_some() {
                     st.right_path = right_path.clone();
                     st.right_doc = None;
+                    st.suggest_candidates.clear();
+                } else if !suggest_candidates.is_empty() {
+                    st.right_path = None;
+                    st.right_doc = None;
+                    st.suggest_candidates = suggest_candidates.clone();
                 }
             }
         });
         apply_dwm_dark(hwnd, dark_mode);
         ShowWindow(hwnd, SW_RESTORE);
         ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
         trigger_diff_reload(hwnd);
         return;
     }
@@ -586,6 +617,7 @@ pub unsafe fn open_diff_window(
         hwnd_btn_copy_md,
         left_path,
         right_path,
+        suggest_candidates,
         left_doc: None,
         right_doc: None,
         report: None,
@@ -617,7 +649,7 @@ pub unsafe fn open_diff_window(
         font_bold: make_font("Microsoft YaHei UI", 9, FW_SEMIBOLD as i32, dpi),
         font_small: make_font("Microsoft YaHei UI", 8, FW_NORMAL as i32, dpi),
         font_mono: make_font("Consolas", 9, FW_NORMAL as i32, dpi),
-        gdip: Gdip::init(),
+        gdip: take_or_init_diff_gdip(),
     };
 
     DIFF_STATE.with(|c| {
@@ -628,6 +660,7 @@ pub unsafe fn open_diff_window(
     apply_dwm_dark(hwnd, dark_mode);
     layout_diff_window(hwnd);
     ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
     SetFocus(hwnd_canvas);
     trigger_diff_reload(hwnd);
 }
@@ -667,7 +700,9 @@ unsafe fn trigger_diff_reload(hwnd: HWND) {
         st.active_hunk = 0;
         st.scroll_y = 0;
 
-        if st.left_path.is_none() || st.right_path.is_none() {
+        let need_async_suggest =
+            st.left_path.is_some() && st.right_path.is_none() && !st.suggest_candidates.is_empty();
+        if st.left_path.is_none() || (st.right_path.is_none() && !need_async_suggest) {
             st.loading = false;
             st.report = None;
             st.blocks.clear();
@@ -676,7 +711,13 @@ unsafe fn trigger_diff_reload(hwnd: HWND) {
             return None;
         }
 
-        // If both docs are already cached for these exact paths, recompute instantly without I/O.
+        let opts = DiffOptions {
+            ignore_whitespace: st.ignore_ws,
+            ignore_blank_lines: st.ignore_ws,
+            context_lines: 3,
+        };
+
+        // If both docs are already cached for these exact paths, recompute cleanly.
         let left_cached = st
             .left_doc
             .as_ref()
@@ -690,16 +731,17 @@ unsafe fn trigger_diff_reload(hwnd: HWND) {
 
         if left_cached && right_cached {
             st.loading = false;
-            let opts = DiffOptions {
-                ignore_whitespace: st.ignore_ws,
-                ignore_blank_lines: st.ignore_ws,
-                context_lines: 3,
-            };
             if let (Some(ld), Some(rd)) = (st.left_doc.as_ref(), st.right_doc.as_ref()) {
                 st.report = Some(diff_extracted_docs(ld, rd, opts));
             }
             return None;
         }
+
+        let candidates = if need_async_suggest {
+            std::mem::take(&mut st.suggest_candidates)
+        } else {
+            Vec::new()
+        };
 
         st.loading = true;
         st.report = None;
@@ -710,6 +752,8 @@ unsafe fn trigger_diff_reload(hwnd: HWND) {
             gen,
             st.left_path.clone(),
             st.right_path.clone(),
+            candidates,
+            opts,
             if left_cached {
                 st.left_doc.clone()
             } else {
@@ -724,31 +768,72 @@ unsafe fn trigger_diff_reload(hwnd: HWND) {
         ))
     });
 
-    if let Some((gen, lp, rp, cached_l, cached_r, slot)) = job {
+    if let Some((gen, lp, rp, candidates, opts, cached_l, cached_r, slot)) = job {
         let hwnd_raw = hwnd as isize;
         let worker = worker_exe_path();
         thread::spawn(move || {
-            let left_res = match (cached_l, lp) {
-                (Some(doc), _) => Ok(Some(doc)),
-                (None, Some(p)) => {
-                    extract_document_for_diff(&p, worker.as_deref(), DEFAULT_DIFF_MAX_BYTES)
-                        .map(Some)
+            // Resolve sibling version suggestion off the UI thread when needed.
+            let resolved_rp = match (rp, lp.as_ref()) {
+                (Some(p), _) => Some(p),
+                (None, Some(lpath)) if !candidates.is_empty() => {
+                    suggest_counterpart_version(lpath, &candidates)
                 }
-                (None, None) => Ok(None),
+                _ => None,
             };
-            let right_res = match (cached_r, rp) {
-                (Some(doc), _) => Ok(Some(doc)),
-                (None, Some(p)) => {
-                    extract_document_for_diff(&p, worker.as_deref(), DEFAULT_DIFF_MAX_BYTES)
-                        .map(Some)
+
+            if resolved_rp.is_none() {
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(AsyncLoadResult {
+                        generation: gen,
+                        resolved_right_path: None,
+                        left_doc: Ok(cached_l),
+                        right_doc: Ok(None),
+                        report: None,
+                    });
                 }
-                (None, None) => Ok(None),
+                PostMessageW(hwnd_raw as HWND, WM_DIFF_LOAD_DONE, 0, 0);
+                return;
+            }
+
+            // Extract left and right documents in parallel (cuts two-PDF/DOCX latency in half).
+            let worker_ref = worker.as_deref();
+            let (left_res, right_res) = thread::scope(|s| {
+                let lh = s.spawn(|| match (cached_l, lp.as_ref()) {
+                    (Some(doc), _) => Ok(Some(doc)),
+                    (None, Some(p)) => {
+                        extract_document_for_diff(p, worker_ref, DEFAULT_DIFF_MAX_BYTES).map(Some)
+                    }
+                    (None, None) => Ok(None),
+                });
+                let rh = s.spawn(|| match (cached_r, resolved_rp.as_ref()) {
+                    (Some(doc), _) => Ok(Some(doc)),
+                    (None, Some(p)) => {
+                        extract_document_for_diff(p, worker_ref, DEFAULT_DIFF_MAX_BYTES).map(Some)
+                    }
+                    (None, None) => Ok(None),
+                });
+                let lr = lh
+                    .join()
+                    .unwrap_or_else(|_| Err("左侧文档提取线程异常终止".to_string()));
+                let rr = rh
+                    .join()
+                    .unwrap_or_else(|_| Err("右侧文档提取线程异常终止".to_string()));
+                (lr, rr)
+            });
+
+            // Compute diff on the background thread so UI stays 100% responsive.
+            let report = match (&left_res, &right_res) {
+                (Ok(Some(ld)), Ok(Some(rd))) => Some(diff_extracted_docs(ld, rd, opts)),
+                _ => None,
             };
+
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(AsyncLoadResult {
                     generation: gen,
+                    resolved_right_path: resolved_rp,
                     left_doc: left_res,
                     right_doc: right_res,
+                    report,
                 });
             }
             PostMessageW(hwnd_raw as HWND, WM_DIFF_LOAD_DONE, 0, 0);
@@ -780,14 +865,11 @@ unsafe fn handle_async_load_done(hwnd: HWND) {
             return;
         }
         st.loading = false;
-        match (res.left_doc, res.right_doc) {
-            (Ok(Some(ld)), Ok(Some(rd))) => {
-                let opts = DiffOptions {
-                    ignore_whitespace: st.ignore_ws,
-                    ignore_blank_lines: st.ignore_ws,
-                    context_lines: 3,
-                };
-                let rep = diff_extracted_docs(&ld, &rd, opts);
+        if let Some(rp) = res.resolved_right_path {
+            st.right_path = Some(rp);
+        }
+        match (res.left_doc, res.right_doc, res.report) {
+            (Ok(Some(ld)), Ok(Some(rd)), Some(rep)) => {
                 st.left_doc = Some(ld);
                 st.right_doc = Some(rd);
                 st.report = Some(rep);
@@ -796,7 +878,7 @@ unsafe fn handle_async_load_done(hwnd: HWND) {
                 st.scroll_y = 0;
                 should_relayout = true;
             }
-            (Err(e), _) | (_, Err(e)) => {
+            (Err(e), _, _) | (_, Err(e), _) => {
                 st.report = None;
                 st.error_msg = Some(e);
                 st.blocks.clear();
@@ -1489,7 +1571,12 @@ unsafe extern "system" fn diff_wnd_proc(
         }
         WM_DESTROY => {
             DIFF_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().take() {
+                if let Some(mut st) = c.borrow_mut().take() {
+                    if let Some(gp) = st.gdip.take() {
+                        DIFF_GDIP_CACHE.with(|cache| {
+                            *cache.borrow_mut() = Some(gp);
+                        });
+                    }
                     if !st.font_title.is_null() {
                         DeleteObject(st.font_title as HGDIOBJ);
                     }
