@@ -3,8 +3,10 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use wispseek::updater::{
-    apply_portable_zip_swap, cleanup_old_binaries, detect_edition, evaluate_release_json,
-    parse_sha256sums, sha256_file, validate_update_url, InstallEdition, SemVer, UpdateCheckOutcome,
+    apply_portable_zip_swap, cleanup_old_binaries, detect_edition, ed25519_pubkey_from_seed,
+    ed25519_sign_bytes, ed25519_verify_bytes, evaluate_gitcode_releases_json,
+    evaluate_release_json, parse_sha256sums, parse_sig_hex, sha256_file, validate_update_url,
+    InstallEdition, ReleaseSource, SemVer, UpdateCheckOutcome,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -112,7 +114,74 @@ fn updater_security_and_edition_matching_rules() {
 
     assert!(validate_update_url("https://release-assets.githubusercontent.com/pkg").is_ok());
     assert!(validate_update_url("https://github.com/honix9/wispseek/releases").is_ok());
+    assert!(
+        validate_update_url("https://api.gitcode.com/api/v5/repos/honix/wispseek/releases").is_ok()
+    );
+    assert!(validate_update_url("https://gitcode.com/honix/wispseek/releases").is_ok());
+    assert!(validate_update_url("http://gitcode.com/honix/wispseek/releases").is_err());
     assert!(SemVer::parse("0.3.1")
         .unwrap()
         .is_newer_than(&SemVer::parse("0.3.0").unwrap()));
+}
+
+#[test]
+fn ed25519_signing_verification_and_gitcode_mirror_security() {
+    // 1. Ed25519 sign & strict verify roundtrip + tamper rejection
+    let seed = [0x42u8; 32];
+    let pubkey = ed25519_pubkey_from_seed(&seed);
+    let sums = b"8473f3723d4d1d29f757d53b58a58dfd030c2ad7c5bdd6376bbcb4bb03310df7  WispSeek-Setup-0.3.5-x64-Full.exe\n";
+    let sig = ed25519_sign_bytes(&seed, sums);
+    assert!(ed25519_verify_bytes(&pubkey, sums, &sig).is_ok());
+
+    // Tampering a single byte in SHA256SUMS.txt MUST fail strict Ed25519 verification!
+    let mut tampered = sums.to_vec();
+    tampered[0] ^= 0x01;
+    assert!(ed25519_verify_bytes(&pubkey, &tampered, &sig).is_err());
+
+    // Zero public key MUST be rejected
+    assert!(ed25519_verify_bytes(&[0u8; 32], sums, &sig).is_err());
+
+    // Hex signature parser roundtrip
+    let hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(parse_sig_hex(&format!("  {hex}\r\n")).unwrap(), sig);
+    assert!(parse_sig_hex("deadbeef").is_err());
+
+    // 2. GitCode mirror JSON MUST reject releases missing SHA256SUMS.txt.sig
+    let unsigned_gc = br#"[{
+        "tag_name": "v0.3.5",
+        "prerelease": false,
+        "name": "WispSeek v0.3.5",
+        "body": "Domestic mirror release",
+        "assets": [
+            {"name": "WispSeek-Setup-0.3.5-x64-Full.exe", "browser_download_url": "https://gitcode.com/honix/wispseek/releases/download/v0.3.5/WispSeek-Setup-0.3.5-x64-Full.exe", "size": 7800000},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://gitcode.com/honix/wispseek/releases/download/v0.3.5/SHA256SUMS.txt", "size": 415}
+        ]
+    }]"#;
+    assert!(
+        evaluate_gitcode_releases_json(unsigned_gc, "0.3.4", InstallEdition::InstalledFull)
+            .is_err(),
+        "unsigned GitCode mirror release must be rejected so Auto mode falls back safely"
+    );
+
+    // 3. Signed GitCode mirror JSON succeeds and tags ReleaseSource::GitCode
+    let signed_gc = br#"[{
+        "tag_name": "v0.3.5",
+        "prerelease": false,
+        "name": "WispSeek v0.3.5",
+        "body": "Domestic mirror release",
+        "assets": [
+            {"name": "WispSeek-Setup-0.3.5-x64-Full.exe", "browser_download_url": "https://gitcode.com/honix/wispseek/releases/download/v0.3.5/WispSeek-Setup-0.3.5-x64-Full.exe", "size": 7800000},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://gitcode.com/honix/wispseek/releases/download/v0.3.5/SHA256SUMS.txt", "size": 415},
+            {"name": "SHA256SUMS.txt.sig", "browser_download_url": "https://gitcode.com/honix/wispseek/releases/download/v0.3.5/SHA256SUMS.txt.sig", "size": 129}
+        ]
+    }]"#;
+    match evaluate_gitcode_releases_json(signed_gc, "0.3.4", InstallEdition::InstalledFull).unwrap()
+    {
+        UpdateCheckOutcome::UpdateAvailable(info) => {
+            assert_eq!(info.source, ReleaseSource::GitCode);
+            assert_eq!(info.version, "0.3.5");
+            assert!(info.sha256sums_sig_url.is_some());
+        }
+        other => panic!("expected UpdateAvailable from signed GitCode mirror, got {other:?}"),
+    }
 }

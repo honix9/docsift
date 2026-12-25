@@ -31,7 +31,8 @@ pub const fn usage_text() -> &'static str {
         "  optimize Compact FTS5 inverted index segments and VACUUM SQLite database\n",
         "  embed    Build or refresh persistent local document vectors (loopback server)\n",
         "  diff     Cross-format document diff (e.g. .docx vs .pdf, .wps vs .md)\n",
-        "  update   Check GitHub Releases for a newer WispSeek version (opt-in, HTTPS only)\n",
+        "  update   Check domestic mirror / GitHub Releases for updates (HTTPS + Ed25519)\n",
+        "  sign     Sign or inspect Ed25519 release signature for SHA256SUMS.txt\n",
         "  doctor   Run self-diagnostics on runtime capabilities and SQLite index health\n",
         "  direct   Zero-write streaming text search over a directory (no index DB)\n",
         "  bench    Generate synthetic corpus and benchmark write/query latency\n",
@@ -70,6 +71,7 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
         "embed" => run_embed(&args[1..], stdout, stderr),
         "diff" => run_diff(&args[1..], stdout, stderr),
         "update" => run_update(&args[1..], stdout, stderr),
+        "sign" => run_sign(&args[1..], stdout, stderr),
         "doctor" => run_doctor(&args[1..], stdout, stderr),
         "direct" => run_direct(&args[1..], stdout, stderr),
         "bench" => run_bench(&args[1..], stdout, stderr),
@@ -197,19 +199,143 @@ fn run_diff<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
     }
 }
 
-fn run_update<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
-    let mut as_json = false;
-    for a in args {
-        match a.as_ref() {
+fn run_sign<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let mut key_file: Option<PathBuf> = None;
+    let mut pubkey_only = false;
+    let mut verify_mode = false;
+    let mut out_file: Option<PathBuf> = None;
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_ref() {
             "-h" | "--help" => {
                 let _ = writeln!(
                     stdout,
-                    "Usage: wispseek update [--check] [--json]\nChecks GitHub Releases (HTTPS + system proxy) for updates matching this edition."
+                    "Usage:\n  wispseek sign --pubkey <key_file>\n  wispseek sign --key <key_file> <input_file> [--out <sig_file>]\n  wispseek sign --verify <input_file> <sig_file>"
                 );
                 return 0;
             }
-            "--check" => {}
-            "--json" => as_json = true,
+            "--pubkey" if i + 1 < args.len() => {
+                pubkey_only = true;
+                key_file = Some(PathBuf::from(args[i + 1].as_ref()));
+                i += 2;
+            }
+            "--key" if i + 1 < args.len() => {
+                key_file = Some(PathBuf::from(args[i + 1].as_ref()));
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_file = Some(PathBuf::from(args[i + 1].as_ref()));
+                i += 2;
+            }
+            "--verify" => {
+                verify_mode = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                positional.push(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "unknown flag for sign: {other}");
+                return 2;
+            }
+        }
+    }
+
+    if pubkey_only {
+        let Some(kf) = key_file else {
+            let _ = writeln!(stderr, "--pubkey requires <key_file>");
+            return 2;
+        };
+        return match crate::updater::read_pubkey_from_key_file(&kf) {
+            Ok((bytes, hex)) => {
+                let arr: Vec<String> = bytes.iter().map(|b| format!("0x{b:02x}")).collect();
+                let _ = writeln!(stdout, "PUBKEY_HEX={hex}");
+                let _ = writeln!(stdout, "PUBKEY_RUST=[{}]", arr.join(", "));
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(stderr, "{e}");
+                1
+            }
+        };
+    }
+
+    if verify_mode {
+        if positional.len() != 2 {
+            let _ = writeln!(
+                stderr,
+                "Usage: wispseek sign --verify <input_file> <sig_file>"
+            );
+            return 2;
+        }
+        return match crate::updater::verify_file_signature(
+            &positional[0],
+            &positional[1],
+            &crate::updater::RELEASE_VERIFY_PUBKEY,
+        ) {
+            Ok(()) => {
+                let _ = writeln!(stdout, "Ed25519 signature OK");
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(stderr, "signature verification failed: {e}");
+                1
+            }
+        };
+    }
+
+    let Some(kf) = key_file else {
+        let _ = writeln!(stderr, "sign requires --key <key_file> <input_file>");
+        return 2;
+    };
+    let Some(input) = positional.first() else {
+        let _ = writeln!(stderr, "sign requires <input_file>");
+        return 2;
+    };
+    let sig_out = out_file.unwrap_or_else(|| PathBuf::from(format!("{}.sig", input.display())));
+    match crate::updater::sign_file_with_key_file(&kf, input, &sig_out) {
+        Ok(sig_hex) => {
+            let _ = writeln!(
+                stdout,
+                "Signed {} -> {}",
+                input.display(),
+                sig_out.display()
+            );
+            let _ = writeln!(stdout, "SIG={sig_hex}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(stderr, "sign failed: {e}");
+            1
+        }
+    }
+}
+
+fn run_update<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let mut as_json = false;
+    let mut source_pref = crate::updater::UpdateSourcePref::Auto;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_ref() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek update [--check] [--source auto|gitcode|github] [--json]\nChecks GitCode CN mirror (Ed25519 signed) with GitHub fallback for updates matching this edition."
+                );
+                return 0;
+            }
+            "--check" => i += 1,
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--source" if i + 1 < args.len() => {
+                source_pref = crate::updater::UpdateSourcePref::parse(Some(args[i + 1].as_ref()));
+                i += 2;
+            }
             other => {
                 let _ = writeln!(stderr, "unknown flag for update: {other}");
                 return 2;
@@ -221,12 +347,13 @@ fn run_update<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let current = env!("CARGO_PKG_VERSION");
-    match crate::updater::check_for_update(current, &exe_dir) {
+    match crate::updater::check_for_update_with_source(current, &exe_dir, source_pref) {
         Ok(crate::updater::UpdateCheckOutcome::UpToDate { current, latest }) => {
             if as_json {
                 let _ = writeln!(
                     stdout,
-                    "{{\"status\":\"up_to_date\",\"current\":\"{current}\",\"latest\":\"{latest}\"}}"
+                    "{{\"status\":\"up_to_date\",\"current\":\"{current}\",\"latest\":\"{latest}\",\"source\":\"{}\"}}",
+                    source_pref.as_setting()
                 );
             } else {
                 let _ = writeln!(
@@ -244,14 +371,16 @@ fn run_update<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
                     "latest": info.version,
                     "asset": info.asset_name,
                     "size": info.asset_size,
+                    "source": format!("{:?}", info.source),
+                    "signed": info.sha256sums_sig_url.is_some(),
                     "url": info.html_url,
                 });
                 let _ = writeln!(stdout, "{val}");
             } else {
                 let _ = writeln!(
                     stdout,
-                    "Update available: v{current} -> v{} ({}, {} bytes)\n{}",
-                    info.version, info.asset_name, info.asset_size, info.html_url
+                    "Update available ({:?}): v{current} -> v{} ({}, {} bytes)\n{}",
+                    info.source, info.version, info.asset_name, info.asset_size, info.html_url
                 );
             }
             0

@@ -418,6 +418,7 @@ mod win_gui {
     const ID_SET_BTN_BUILD_VEC: usize = 323;
     const ID_SET_CHK_AUTO_UPDATE: usize = 324;
     const ID_SET_BTN_CHECK_UPDATE: usize = 325;
+    const ID_SET_BTN_UPDATE_SOURCE: usize = 326;
     const ID_SET_DRIVE_BASE: usize = 330;
 
     const HOTKEY_ALT_Q: i32 = 1;
@@ -450,6 +451,8 @@ mod win_gui {
         chk_quick_launcher: HWND,
         chk_cjk_seg: HWND,
         chk_auto_update: HWND,
+        btn_update_source: HWND,
+        update_source_pref: wispseek::updater::UpdateSourcePref,
         edit_excl_dirs: HWND,
         edit_excl_exts: HWND,
         edit_sem_endpoint: HWND,
@@ -2172,7 +2175,7 @@ mod win_gui {
                         if dlg.hovered_btn != hwnd && hwnd != st.hwnd_main {
                             let id = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(hwnd)
                                 as usize;
-                            if (ID_SET_ROOTS_LIST..=ID_SET_BTN_CHECK_UPDATE).contains(&id) {
+                            if (ID_SET_ROOTS_LIST..=ID_SET_BTN_UPDATE_SOURCE).contains(&id) {
                                 dlg.hovered_btn = hwnd;
                                 return true;
                             }
@@ -10852,14 +10855,22 @@ mod win_gui {
         );
         let chk_auto_update = mk_chk(
             if en {
-                "Check for updates on startup (once per 24h, GitHub Releases only, no telemetry)"
+                "Auto-check updates daily (no telemetry)"
             } else {
-                "启动时自动检查新版本（每日最多一次，仅访问 GitHub Releases，不上传隐私）"
+                "每日自动检查更新（不上传隐私）"
             },
             ID_SET_CHK_AUTO_UPDATE,
             20,
-            y_s4 + 118,
-            576,
+            y_s4 + 120,
+            290,
+        );
+        let btn_update_source = mk_btn(
+            wispseek::updater::UpdateSourcePref::Auto.display_label(en),
+            ID_SET_BTN_UPDATE_SOURCE,
+            318,
+            y_s4 + 114,
+            278,
+            28,
         );
 
         // Footer Action Bar
@@ -10926,6 +10937,8 @@ mod win_gui {
                     chk_quick_launcher,
                     chk_cjk_seg,
                     chk_auto_update,
+                    btn_update_source,
+                    update_source_pref: wispseek::updater::UpdateSourcePref::Auto,
                     edit_excl_dirs,
                     edit_excl_exts,
                     edit_sem_endpoint,
@@ -11013,6 +11026,23 @@ mod win_gui {
                 .flatten()
                 .is_some_and(|v| v == "true" || v == "1");
             SendMessageW(dlg.chk_auto_update, BM_SETCHECK, usize::from(auto_upd), 0);
+            let src_pref = wispseek::updater::UpdateSourcePref::parse(
+                g.get_setting("update.source").ok().flatten().as_deref(),
+            );
+            let en = st.lang.is_en();
+            let btn_src = dlg.btn_update_source;
+            drop(g);
+            if let Some(ref mut d_mut) = st.settings_dlg {
+                d_mut.update_source_pref = src_pref;
+            }
+            set_window_text(btn_src, src_pref.display_label(en));
+            InvalidateRect(btn_src, null(), 0);
+            let Ok(g) = st.store.lock() else {
+                return;
+            };
+            let Some(ref dlg) = st.settings_dlg else {
+                return;
+            };
 
             if let Ok((dirs, exts)) = g.list_exclusions() {
                 set_window_text(dlg.edit_excl_dirs, &dirs.join(", "));
@@ -11062,6 +11092,7 @@ mod win_gui {
                 let _ = g.set_setting("cjk_boundary_filter", chk(dlg.chk_cjk_seg));
                 let _ = g.set_setting("ui.quick_launcher", if ql_on { "1" } else { "0" });
                 let _ = g.set_setting("update.auto_check", chk(dlg.chk_auto_update));
+                let _ = g.set_setting("update.source", dlg.update_source_pref.as_setting());
                 let _ = g.set_semantic_config(&sem_ep, &sem_mdl);
 
                 if let Ok((old_dirs, old_exts)) = g.list_exclusions() {
@@ -11494,6 +11525,36 @@ mod win_gui {
                             );
                         }
                     }
+                    ID_SET_BTN_UPDATE_SOURCE => {
+                        let next_lbl = STATE.with(|cell| {
+                            let mut b = cell.borrow_mut();
+                            let st = b.as_mut()?;
+                            let en = st.lang.is_en();
+                            let dlg = st.settings_dlg.as_mut()?;
+                            let next = match dlg.update_source_pref {
+                                wispseek::updater::UpdateSourcePref::Auto => {
+                                    wispseek::updater::UpdateSourcePref::GitCode
+                                }
+                                wispseek::updater::UpdateSourcePref::GitCode => {
+                                    wispseek::updater::UpdateSourcePref::GitHub
+                                }
+                                wispseek::updater::UpdateSourcePref::GitHub => {
+                                    wispseek::updater::UpdateSourcePref::Auto
+                                }
+                            };
+                            dlg.update_source_pref = next;
+                            let btn = dlg.btn_update_source;
+                            if let Ok(mut g) = st.store.lock() {
+                                let _ = g.set_setting("update.source", next.as_setting());
+                            }
+                            st.available_update = None;
+                            Some((btn, next.display_label(en)))
+                        });
+                        if let Some((hb, lbl)) = next_lbl {
+                            set_window_text(hb, lbl);
+                            InvalidateRect(hb, null(), 0);
+                        }
+                    }
                     ID_SET_BTN_CHECK_UPDATE => {
                         trigger_update_check(true);
                     }
@@ -11806,17 +11867,28 @@ mod win_gui {
             {
                 return None;
             }
-            Some((st.hwnd_main as usize, Arc::clone(&st.update_check_slot)))
+            let source_pref = wispseek::updater::UpdateSourcePref::parse(
+                g.get_setting("update.source").ok().flatten().as_deref(),
+            );
+            Some((
+                st.hwnd_main as usize,
+                Arc::clone(&st.update_check_slot),
+                source_pref,
+            ))
         });
 
-        let Some((main_raw, slot)) = should_run else {
+        let Some((main_raw, slot, source_pref)) = should_run else {
             return;
         };
 
         let exe_dir = current_exe_dir();
         thread::spawn(move || {
             thread::sleep(std::time::Duration::from_secs(4));
-            let res = wispseek::updater::check_for_update(env!("CARGO_PKG_VERSION"), &exe_dir);
+            let res = wispseek::updater::check_for_update_with_source(
+                env!("CARGO_PKG_VERSION"),
+                &exe_dir,
+                source_pref,
+            );
             if let Ok(mut g) = slot.lock() {
                 *g = Some((false, res));
             }
@@ -11855,28 +11927,40 @@ mod win_gui {
                 return None;
             }
             st.update_checking = true;
+            let source_pref = wispseek::updater::UpdateSourcePref::parse(
+                st.store
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get_setting("update.source").ok().flatten())
+                    .as_deref(),
+            );
             Some((
                 st.hwnd_main as usize,
                 Arc::clone(&st.update_check_slot),
                 st.lang.is_en(),
+                source_pref,
             ))
         });
 
-        let Some((main_raw, slot, en)) = launch else {
+        let Some((main_raw, slot, en, source_pref)) = launch else {
             return;
         };
 
         if interactive {
             set_status_override(Some(if en {
-                "Checking GitHub for updates...".to_string()
+                "Checking domestic mirror / GitHub for updates...".to_string()
             } else {
-                "正在向 GitHub 检查更新...".to_string()
+                "正在通过国内镜像 / GitHub 检查更新...".to_string()
             }));
         }
 
         let exe_dir = current_exe_dir();
         thread::spawn(move || {
-            let res = wispseek::updater::check_for_update(env!("CARGO_PKG_VERSION"), &exe_dir);
+            let res = wispseek::updater::check_for_update_with_source(
+                env!("CARGO_PKG_VERSION"),
+                &exe_dir,
+                source_pref,
+            );
             if let Ok(mut g) = slot.lock() {
                 *g = Some((interactive, res));
             }

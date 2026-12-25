@@ -8,6 +8,7 @@ description = "WispSeek - lightweight, low-memory local full-text search engine"
 [dependencies]
 calamine = "0.30"
 cfb = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 encoding_rs = "0.8"
 flate2 = "1"
 lopdf = { version = "0.34", default-features = false, features = ["nom_parser", "chrono_time"] }

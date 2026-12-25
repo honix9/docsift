@@ -358,10 +358,11 @@ pub unsafe fn show_update_dialog(
         skip_w,
     );
     let hwnd_btn_github = mk_btn(
-        if en {
-            "GitHub page"
-        } else {
-            "去 GitHub 查看"
+        match (info.source, en) {
+            (wispseek::updater::ReleaseSource::GitCode, true) => "GitCode page",
+            (wispseek::updater::ReleaseSource::GitCode, false) => "打开发布页",
+            (wispseek::updater::ReleaseSource::GitHub, true) => "GitHub page",
+            (wispseek::updater::ReleaseSource::GitHub, false) => "去 GitHub 查看",
         },
         ID_UPD_BTN_GITHUB,
         m + skip_w + dip(8, dpi),
@@ -384,10 +385,22 @@ pub unsafe fn show_update_dialog(
         later_w,
     );
 
-    let idle_stage = if en {
-        "Verified via SHA256SUMS.txt before applying. Your search index is untouched.".to_string()
-    } else {
-        "下载后将核对 SHA256SUMS.txt 完整性再静默更新，本地索引库不受影响。".to_string()
+    let idle_stage = match (info.source, en) {
+        (wispseek::updater::ReleaseSource::GitCode, true) => {
+            "Ed25519 signature + SHA-256 verified offline before applying. Your search index is untouched."
+                .to_string()
+        }
+        (wispseek::updater::ReleaseSource::GitCode, false) => {
+            "国内镜像下载后将强制通过 Ed25519 离线验签 + SHA-256 校验，本地索引库不受影响。"
+                .to_string()
+        }
+        (wispseek::updater::ReleaseSource::GitHub, true) => {
+            "Verified via SHA256SUMS.txt (and Ed25519 when signed) before applying. Index untouched."
+                .to_string()
+        }
+        (wispseek::updater::ReleaseSource::GitHub, false) => {
+            "下载后将核对 SHA256SUMS.txt 完整性再静默更新，本地索引库不受影响。".to_string()
+        }
     };
 
     UPD_STATE.with(|c| {
@@ -725,19 +738,21 @@ unsafe fn paint_update_dialog(hwnd: HWND, hdc_screen: HDC) {
         };
         let sub = if st.en {
             format!(
-                "v{}  →  v{}   ·   {}   ·   {}",
+                "v{} → v{}  ·  {}  ·  {}  ·  {}",
                 st.current_version,
                 st.info.version,
                 st.info.edition.display_label(true),
-                size_s
+                size_s,
+                st.info.source.display_label(true)
             )
         } else {
             format!(
-                "当前 v{}  →  最新 v{}   ·   {}   ·   {}",
+                "v{} → v{}  ·  {}  ·  {}  ·  {}",
                 st.current_version,
                 st.info.version,
                 st.info.edition.display_label(false),
-                size_s
+                size_s,
+                st.info.source.display_label(false)
             )
         };
         SelectObject(mem_dc, st.font_small as HGDIOBJ);

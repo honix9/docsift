@@ -15,20 +15,99 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
 
 /// GitHub repository `owner/repo` hosting official WispSeek releases.
 pub const GITHUB_REPO: &str = "honix9/wispseek";
-/// Latest release API endpoint.
+/// Latest release API endpoint on GitHub.
 pub const RELEASES_LATEST_API: &str =
     "https://api.github.com/repos/honix9/wispseek/releases/latest";
 /// Zero-rate-limit web redirect endpoint used automatically when `api.github.com`
 /// returns HTTP 403/429 (common on shared VPN/proxy exit IPs).
 pub const RELEASES_LATEST_WEB: &str = "https://github.com/honix9/wispseek/releases/latest";
-/// Public browser-facing releases URL for fallback links.
+/// Public browser-facing GitHub releases URL for fallback links.
 pub const RELEASES_PAGE_URL: &str = "https://github.com/honix9/wispseek/releases";
+
+/// Official domestic mirror repository on GitCode (fast direct access in mainland China).
+pub const GITCODE_REPO: &str = "honix/wispseek";
+/// GitCode Releases API endpoint (anonymous public JSON array).
+pub const GITCODE_RELEASES_API: &str =
+    "https://api.gitcode.com/api/v5/repos/honix/wispseek/releases";
+/// Browser-facing GitCode releases page.
+pub const GITCODE_RELEASES_PAGE: &str = "https://gitcode.com/honix/wispseek/releases";
+
+/// Official Ed25519 release-signing public key (32 bytes, hex `5ae9b1d3...dfb1e7f`) embedded into WispSeek.
+/// Every domestic mirror download MUST pass strict Ed25519 verification of `SHA256SUMS.txt.sig`
+/// against this key before checking package SHA-256 or applying the update.
+pub const RELEASE_VERIFY_PUBKEY: [u8; 32] = [
+    0x5a, 0xe9, 0xb1, 0xd3, 0xb1, 0xe7, 0x6e, 0xe2, 0x55, 0x6d, 0x91, 0x11, 0x4d, 0xfb, 0x5e, 0x11,
+    0x4d, 0xd1, 0x49, 0x53, 0x6b, 0x86, 0x10, 0x6f, 0xcd, 0x2b, 0x6e, 0x1a, 0x1d, 0xfb, 0x1e, 0x7f,
+];
+
 /// Minimum interval (seconds) between automatic background update checks (24h).
 pub const AUTO_CHECK_INTERVAL_SECS: i64 = 86_400;
+
+/// User preference controlling which update source is queried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateSourcePref {
+    /// Prefer domestic GitCode mirror (4s fast failover), then automatically fall back to GitHub.
+    #[default]
+    Auto,
+    /// Query GitCode domestic mirror only (requires valid Ed25519 signature).
+    GitCode,
+    /// Query GitHub official Releases only.
+    GitHub,
+}
+
+impl UpdateSourcePref {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("github") => Self::GitHub,
+            Some("gitcode") | Some("mirror") | Some("cn") => Self::GitCode,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::GitCode => "gitcode",
+            Self::GitHub => "github",
+        }
+    }
+
+    pub fn display_label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Auto, false) => "更新源：国内镜像优先（自动回退）",
+            (Self::GitCode, false) => "更新源：仅 GitCode 国内镜像",
+            (Self::GitHub, false) => "更新源：仅 GitHub 官方",
+            (Self::Auto, true) => "Source: CN Mirror + GitHub Fallback",
+            (Self::GitCode, true) => "Source: GitCode CN Mirror Only",
+            (Self::GitHub, true) => "Source: GitHub Official Only",
+        }
+    }
+}
+
+/// Which upstream host served the matched [`ReleaseInfo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseSource {
+    /// Domestic GitCode mirror (`honix/wispseek`) — Ed25519 signature MANDATORY.
+    GitCode,
+    /// Official GitHub Releases (`honix9/wispseek`) — Ed25519 verified whenever `.sig` is present.
+    GitHub,
+}
+
+impl ReleaseSource {
+    pub fn display_label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::GitCode, false) => "GitCode 国内镜像（Ed25519 离线验签）",
+            (Self::GitHub, false) => "GitHub 官方源",
+            (Self::GitCode, true) => "GitCode CN Mirror (Ed25519 Signed)",
+            (Self::GitHub, true) => "GitHub Official",
+        }
+    }
+}
 
 /// Distribution edition detected from the running executable directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +218,7 @@ impl SemVer {
     }
 }
 
-/// Verified metadata for an available GitHub release.
+/// Verified metadata for an available release (from domestic mirror or GitHub).
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub version: String,
@@ -151,6 +230,8 @@ pub struct ReleaseInfo {
     pub asset_url: String,
     pub asset_size: u64,
     pub sha256sums_url: Option<String>,
+    pub sha256sums_sig_url: Option<String>,
+    pub source: ReleaseSource,
     pub edition: InstallEdition,
 }
 
@@ -271,7 +352,13 @@ fn is_allowed_update_host(host: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "github-releases.githubusercontent.com"
+            | "api.gitcode.com"
+            | "gitcode.com"
+            | "raw.gitcode.com"
     ) || host.ends_with(".githubusercontent.com")
+        || host.ends_with(".gitcode.com")
+        || host.ends_with(".gitcode.net")
+        || host.ends_with(".myhuaweicloud.com")
 }
 
 /// Parses `SHA256SUMS.txt` into a map of `asset_filename -> lowercase 64-hex sha256`.
@@ -352,6 +439,15 @@ pub fn evaluate_release_json(
         validate_update_url(u)?;
     }
 
+    let sig_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"))
+        .map(|a| a.browser_download_url.clone());
+    if let Some(ref u) = sig_url {
+        validate_update_url(u)?;
+    }
+
     let html_url = rel
         .html_url
         .filter(|u| validate_update_url(u).is_ok())
@@ -367,6 +463,92 @@ pub fn evaluate_release_json(
         asset_url: asset.browser_download_url.clone(),
         asset_size: asset.size,
         sha256sums_url: sha_url,
+        sha256sums_sig_url: sig_url,
+        source: ReleaseSource::GitHub,
+        edition,
+    }))
+}
+
+/// Parses a GitCode Releases JSON array (`/api/v5/repos/:owner/:repo/releases`) against
+/// `current_version` and `edition`.
+///
+/// Security: requires BOTH `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` on the mirror so
+/// domestic mirror downloads are always Ed25519-verified offline against `RELEASE_VERIFY_PUBKEY`.
+pub fn evaluate_gitcode_releases_json(
+    json_bytes: &[u8],
+    current_version: &str,
+    edition: InstallEdition,
+) -> Result<UpdateCheckOutcome, String> {
+    let releases: Vec<GhRelease> = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("解析 GitCode 镜像元数据失败：{e}"))?;
+    let cur = SemVer::parse(current_version)
+        .ok_or_else(|| format!("当前版本号格式异常：{current_version}"))?;
+    let norm_cur = current_version.trim_start_matches(['v', 'V']).to_string();
+
+    // Pick the newest non-draft, non-prerelease entry by SemVer.
+    let mut best: Option<(SemVer, &GhRelease)> = None;
+    for rel in &releases {
+        if rel.draft || rel.prerelease {
+            continue;
+        }
+        let Some(ver) = SemVer::parse(&rel.tag_name) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(bv, _)| ver.is_newer_than(bv)) {
+            best = Some((ver, rel));
+        }
+    }
+
+    let Some((latest_ver, rel)) = best else {
+        return Err("GitCode 镜像仓库暂未发布正式版本".to_string());
+    };
+    let norm_latest = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
+    if !latest_ver.is_newer_than(&cur) {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current: norm_cur,
+            latest: norm_latest,
+        });
+    }
+
+    let expected_name = edition.expected_asset_name(&norm_latest);
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&expected_name))
+        .ok_or_else(|| format!("GitCode 镜像 v{norm_latest} 暂未上传 {expected_name}"))?;
+    validate_update_url(&asset.browser_download_url)?;
+
+    let sha_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone())
+        .ok_or_else(|| "GitCode 镜像缺少 SHA256SUMS.txt，已拒绝并回退".to_string())?;
+    validate_update_url(&sha_url)?;
+
+    let sig_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"))
+        .map(|a| a.browser_download_url.clone())
+        .ok_or_else(|| {
+            "GitCode 镜像缺少 Ed25519 签名文件 SHA256SUMS.txt.sig，已拒绝并回退".to_string()
+        })?;
+    validate_update_url(&sig_url)?;
+
+    let html_url = format!("{GITCODE_RELEASES_PAGE}/tag/{}", rel.tag_name);
+    Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
+        version: norm_latest,
+        tag_name: rel.tag_name.clone(),
+        name: rel.name.clone().unwrap_or_default(),
+        body: rel.body.clone().unwrap_or_default(),
+        html_url,
+        asset_name: asset.name.clone(),
+        asset_url: asset.browser_download_url.clone(),
+        asset_size: asset.size,
+        sha256sums_url: Some(sha_url),
+        sha256sums_sig_url: Some(sig_url),
+        source: ReleaseSource::GitCode,
         edition,
     }))
 }
@@ -420,18 +602,16 @@ pub fn evaluate_release_tag_fallback(
         asset_url,
         asset_size: 0,
         sha256sums_url: Some(sha_url),
+        sha256sums_sig_url: None,
+        source: ReleaseSource::GitHub,
         edition,
     }))
 }
 
-/// Checks GitHub Releases for a newer version matching the running edition.
-/// Automatically falls back to `github.com/.../releases/latest` 302 redirect
-/// when `api.github.com` returns HTTP 403/429 (e.g. shared proxy/VPN rate limit).
-pub fn check_for_update(
+fn check_github_update(
     current_version: &str,
-    exe_dir: &Path,
+    edition: InstallEdition,
 ) -> Result<UpdateCheckOutcome, String> {
-    let edition = detect_edition(exe_dir);
     match http_get_bytes(
         RELEASES_LATEST_API,
         "application/vnd.github+json",
@@ -448,8 +628,63 @@ pub fn check_for_update(
     }
 }
 
-/// Downloads `info.sha256sums_url` and `info.asset_url`, verifies SHA-256 strictly,
-/// and returns the verified local package path in `%TEMP%\WispSeek-Update`.
+fn check_gitcode_update(
+    current_version: &str,
+    edition: InstallEdition,
+) -> Result<UpdateCheckOutcome, String> {
+    let bytes = http_get_bytes(
+        GITCODE_RELEASES_API,
+        "application/json",
+        current_version,
+        4_000,
+    )?;
+    evaluate_gitcode_releases_json(&bytes, current_version, edition)
+}
+
+/// Checks for a newer WispSeek release using the configured source preference.
+///
+/// In [`UpdateSourcePref::Auto`] mode (default), queries the fast domestic GitCode mirror
+/// first (4s timeout) and seamlessly falls back to official GitHub Releases if the mirror
+/// is unavailable, unsigned, or behind.
+pub fn check_for_update_with_source(
+    current_version: &str,
+    exe_dir: &Path,
+    pref: UpdateSourcePref,
+) -> Result<UpdateCheckOutcome, String> {
+    let edition = detect_edition(exe_dir);
+    match pref {
+        UpdateSourcePref::GitHub => check_github_update(current_version, edition),
+        UpdateSourcePref::GitCode => check_gitcode_update(current_version, edition),
+        UpdateSourcePref::Auto => match check_gitcode_update(current_version, edition) {
+            Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                Ok(UpdateCheckOutcome::UpdateAvailable(info))
+            }
+            Ok(up_to_date) => {
+                // Mirror says up-to-date; quickly check GitHub in case a brand-new release
+                // hasn't synced yet, but return mirror's UpToDate smoothly if GitHub is slow/blocked.
+                match check_github_update(current_version, edition) {
+                    Ok(UpdateCheckOutcome::UpdateAvailable(gh)) => {
+                        Ok(UpdateCheckOutcome::UpdateAvailable(gh))
+                    }
+                    _ => Ok(up_to_date),
+                }
+            }
+            Err(_) => check_github_update(current_version, edition),
+        },
+    }
+}
+
+/// Checks for a newer version matching the running edition using `UpdateSourcePref::Auto`.
+pub fn check_for_update(
+    current_version: &str,
+    exe_dir: &Path,
+) -> Result<UpdateCheckOutcome, String> {
+    check_for_update_with_source(current_version, exe_dir, UpdateSourcePref::Auto)
+}
+
+/// Downloads `info.sha256sums_url` (and `SHA256SUMS.txt.sig` for Ed25519 offline verification)
+/// plus `info.asset_url`, verifies signature & SHA-256 strictly, and returns the verified
+/// local package path in `%TEMP%\WispSeek-Update`.
 pub fn download_and_verify_update<F>(
     info: &ReleaseInfo,
     current_version: &str,
@@ -460,7 +695,7 @@ where
     F: FnMut(u64, Option<u64>),
 {
     let sha_url = info.sha256sums_url.as_deref().ok_or_else(|| {
-        "该 Release 缺少 SHA256SUMS.txt 校验文件，为确保安全已中止自动更新，请前往 GitHub 手动确认。"
+        "该 Release 缺少 SHA256SUMS.txt 校验文件，为确保安全已中止自动更新，请前往官网手动确认。"
             .to_string()
     })?;
 
@@ -469,6 +704,21 @@ where
     }
 
     let sums_bytes = http_get_bytes(sha_url, "text/plain", current_version, 10_000)?;
+
+    // Mandatory Ed25519 signature verification for domestic mirror (and whenever `.sig` is present on GitHub).
+    let must_verify_sig =
+        info.source == ReleaseSource::GitCode || info.sha256sums_sig_url.is_some();
+    if must_verify_sig {
+        let sig_url = info.sha256sums_sig_url.as_deref().ok_or_else(|| {
+            "国内镜像缺少 Ed25519 签名文件（SHA256SUMS.txt.sig），出于安全策略已拒绝更新。"
+                .to_string()
+        })?;
+        let sig_bytes = http_get_bytes(sig_url, "text/plain", current_version, 10_000)?;
+        let sig_text = String::from_utf8_lossy(&sig_bytes);
+        let sig_raw = parse_sig_hex(&sig_text)?;
+        ed25519_verify_bytes(&RELEASE_VERIFY_PUBKEY, &sums_bytes, &sig_raw)?;
+    }
+
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let sums = parse_sha256sums(&sums_text);
     let expected_hash = sums
@@ -756,6 +1006,122 @@ fn sanitize_zip_entry_path(raw: &str) -> Result<PathBuf, String> {
         return Err("压缩包条目路径为空".to_string());
     }
     Ok(clean)
+}
+
+// ============================================================================
+// Pure-Rust Ed25519 Offline Release Signing & Verification (RFC 8032)
+// ============================================================================
+
+fn parse_fixed_hex<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if cleaned.len() != N * 2 {
+        return Err(format!(
+            "{label} 十六进制长度无效（期望 {} 字符，实际 {}）",
+            N * 2,
+            cleaned.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    let bytes = cleaned.as_bytes();
+    for i in 0..N {
+        let hi = (bytes[i * 2] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("{label} 包含非法十六进制字符"))?;
+        let lo = (bytes[i * 2 + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("{label} 包含非法十六进制字符"))?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Parses a 64-byte Ed25519 signature from a 128-char hex string (e.g. `SHA256SUMS.txt.sig`).
+pub fn parse_sig_hex(raw: &str) -> Result<[u8; 64], String> {
+    parse_fixed_hex::<64>(raw, "Ed25519 签名")
+}
+
+/// Derives the 32-byte Ed25519 verifying public key from a 32-byte private seed.
+pub fn ed25519_pubkey_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+    let sk = SigningKey::from_bytes(seed);
+    sk.verifying_key().to_bytes()
+}
+
+/// Signs `message` with a 32-byte Ed25519 private seed, returning the 64-byte signature.
+pub fn ed25519_sign_bytes(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    let sk = SigningKey::from_bytes(seed);
+    sk.sign(message).to_bytes()
+}
+
+/// Strictly verifies `sig` over `message` against `pubkey` (RFC 8032, rejects malleable/zero keys).
+pub fn ed25519_verify_bytes(
+    pubkey: &[u8; 32],
+    message: &[u8],
+    sig: &[u8; 64],
+) -> Result<(), String> {
+    if pubkey.iter().all(|&b| b == 0) {
+        return Err("内置 Ed25519 公钥尚未配置，已拒绝镜像验签".to_string());
+    }
+    let vk =
+        VerifyingKey::from_bytes(pubkey).map_err(|_| "内置 Ed25519 公钥格式无效".to_string())?;
+    let signature = Signature::from_bytes(sig);
+    vk.verify_strict(message, &signature)
+        .map_err(|_| "Ed25519 离线签名校验失败！校验清单可能已被篡改，已中止更新。".to_string())
+}
+
+/// Reads the 32-byte hex private seed from `key_path` and returns its 32-byte public key + hex.
+pub fn read_pubkey_from_key_file(key_path: &Path) -> Result<([u8; 32], String), String> {
+    let raw = fs::read_to_string(key_path)
+        .map_err(|e| format!("读取签名私钥失败 ({}): {e}", key_path.display()))?;
+    let seed = parse_fixed_hex::<32>(&raw, "Ed25519 私钥")?;
+    let pk = ed25519_pubkey_from_seed(&seed);
+    let hex = encode_hex_lower(&pk);
+    Ok((pk, hex))
+}
+
+/// Signs `input_path` (e.g. `dist/SHA256SUMS.txt`) using the private seed in `key_path`
+/// and writes a 128-char hex signature file to `sig_out_path`.
+pub fn sign_file_with_key_file(
+    key_path: &Path,
+    input_path: &Path,
+    sig_out_path: &Path,
+) -> Result<String, String> {
+    let raw_key = fs::read_to_string(key_path)
+        .map_err(|e| format!("读取签名私钥失败 ({}): {e}", key_path.display()))?;
+    let seed = parse_fixed_hex::<32>(&raw_key, "Ed25519 私钥")?;
+    let msg = fs::read(input_path)
+        .map_err(|e| format!("读取待签名文件失败 ({}): {e}", input_path.display()))?;
+    let sig = ed25519_sign_bytes(&seed, &msg);
+    let sig_hex = encode_hex_lower(&sig);
+    fs::write(sig_out_path, format!("{sig_hex}\n"))
+        .map_err(|e| format!("写入签名文件失败 ({}): {e}", sig_out_path.display()))?;
+    Ok(sig_hex)
+}
+
+/// Verifies `input_path` against hex signature file `sig_path` using `pubkey`.
+pub fn verify_file_signature(
+    input_path: &Path,
+    sig_path: &Path,
+    pubkey: &[u8; 32],
+) -> Result<(), String> {
+    let msg = fs::read(input_path)
+        .map_err(|e| format!("读取待验签文件失败 ({}): {e}", input_path.display()))?;
+    let sig_raw = fs::read_to_string(sig_path)
+        .map_err(|e| format!("读取签名文件失败 ({}): {e}", sig_path.display()))?;
+    let sig = parse_sig_hex(&sig_raw)?;
+    ed25519_verify_bytes(pubkey, &msg, &sig)
 }
 
 // ============================================================================
