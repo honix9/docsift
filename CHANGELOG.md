@@ -5,6 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.6] — 2026-12-25 (Engineering Floor Hardening: Persistent Worker Pool, 4-Lane Indexing, Instant Diff & Smooth Alt+Q)
+
+### Added
+- **Persistent Isolated Extractor Worker Pool (`src/subproc.rs`, `src/cli.rs`, `src/index.rs`)**:
+  - Added `--extract-worker-batch` framed stdio protocol and `PersistentWorker` reusing up to 4 isolated worker processes across bulk Office/WPS/OFD/PDF/Archive indexing—eliminating tens of thousands of per-file `CreateProcessW` and `pdfium.dll` reload overheads (**1,042 DOCX/s** measured in release) while preserving full OS crash isolation, 1 GiB Windows Job Object memory caps, per-file hard timeouts, automatic crash/hang respawn, and proactive 250-task hygiene recycling.
+- **Parallel Directory Scanner & Zero-Waste Syscalls (`src/scanner.rs`)**:
+  - Eliminated 3 redundant `.wispseekignore` pre-stat syscalls per directory and cached Windows cloud-placeholder flags directly from directory-walk metadata (eliminating hundreds of thousands of `symlink_metadata` calls on large drives).
+  - Added bounded 4-thread parallel subtree traversal with streaming discovery progress.
+- **4-Lane Priority Indexing & Periodic Non-Blocking WAL Checkpoints (`src/index.rs`)**:
+  - Split scanning into **Lane 0 (filename-only fallback, 2,000 rows/batch)** → **Lane 1 (pure text/code, 512 rows/batch)** → **Lane 2 (persistent worker pool Office/PDF/Archive, 64 rows/batch)** → **Lane 3 (heavy ≥4 MiB & OCR)**, so full-disk filename/pinyin search becomes usable within seconds before heavy docs finish.
+  - Added periodic `PRAGMA wal_checkpoint(PASSIVE)` every 5,000 committed rows to prevent WAL bloat during massive full-disk scans.
+- **Windows Sleep / Wake Self-Healing (`src/bin/wispseek-gui/main.rs`)**:
+  - Handles `WM_POWERBROADCAST` resume events by quietly restarting directory watchers and running an incremental reconcile after a 5-second settle delay.
+
+### Fixed
+- **Instant Cross-Format Diff Window Launch (`src/diff.rs`, `src/bin/wispseek-gui/diff_ui.rs`, `main.rs`)**:
+  - Eliminated multi-second stall when clicking「对比」by moving sibling version suggestion off the UI thread, replacing 200 redundant `Path::is_file()` syscalls with cached `DirEntry::file_type()`, reusing a process-cached `Gdip` instance, extracting both documents in parallel (`thread::scope`), and computing diffs off the UI thread.
+- **Zero-Stutter `Alt+Q` Quick Launcher Chinese Typing (`src/bin/wispseek-gui/launcher.rs`)**:
+  - Removed keystroke 90 ms synchronous debounce search that stuttered during Chinese IME input; switched to explicit **Enter to search (async WAL reader + `skip_heavy_snippets: true`) → Enter again to open / fill file dialog**, with live searching / empty status rows.
+
+---
+
 ## [0.3.5] — 2026-12-25 (Domestic GitCode Mirror Auto-Fallback & Ed25519 Offline Signature Verification)
 
 ### Added
