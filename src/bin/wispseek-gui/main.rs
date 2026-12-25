@@ -109,7 +109,7 @@ mod win_gui {
         GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW,
         PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-        SetProcessDPIAware, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+        SetProcessDPIAware, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
         TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW,
         CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
         GWLP_WNDPROC, GWL_STYLE, HICON, IDC_ARROW, IDC_HAND, IDC_SIZENS, IDC_SIZEWE,
@@ -423,6 +423,10 @@ mod win_gui {
 
     const HOTKEY_ALT_Q: i32 = 1;
     const TIMER_DEBOUNCE: usize = 1;
+    const TIMER_WAKE_RECONCILE: usize = 2;
+    const WM_POWERBROADCAST_VAL: u32 = 0x0218;
+    const PBT_APMRESUMESUSPEND_VAL: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC_VAL: usize = 0x0012;
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const WM_SCAN_DONE: u32 = WM_APP + 2;
     const WM_VEC_BUILD_DONE: u32 = WM_APP + 8;
@@ -12611,10 +12615,36 @@ mod win_gui {
                 }
                 0
             }
+            WM_POWERBROADCAST_VAL => {
+                if wparam == PBT_APMRESUMEAUTOMATIC_VAL || wparam == PBT_APMRESUMESUSPEND_VAL {
+                    // Wait 5s after system wake for drives/network shares to settle, then
+                    // restart directory watchers and reconcile any offline changes quietly.
+                    SetTimer(hwnd, TIMER_WAKE_RECONCILE, 5_000, None);
+                }
+                1
+            }
             WM_TIMER => {
                 if wparam == TIMER_DEBOUNCE {
                     KillTimer(hwnd, TIMER_DEBOUNCE);
                     perform_search();
+                } else if wparam == TIMER_WAKE_RECONCILE {
+                    KillTimer(hwnd, TIMER_WAKE_RECONCILE);
+                    restart_watcher_async();
+                    let should_scan = STATE.with(|cell| {
+                        cell.borrow().as_ref().is_some_and(|st| {
+                            !st.scanning
+                                && !st.paused
+                                && st
+                                    .store
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.roots().ok())
+                                    .is_some_and(|r| !r.is_empty())
+                        })
+                    });
+                    if should_scan {
+                        trigger_background_scan();
+                    }
                 }
                 0
             }

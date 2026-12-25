@@ -61,6 +61,7 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
             0
         }
         "--extract-worker" => crate::subproc::run_worker_stdio(),
+        "--extract-worker-batch" => crate::subproc::run_worker_batch_stdio(),
         "scan" => run_scan(&args[1..], stdout, stderr),
         "index" => run_index(&args[1..], stdout, stderr),
         "search" => run_search(&args[1..], stdout, stderr),

@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use crate::errkind::{AppError, ErrorKind};
@@ -87,6 +87,8 @@ pub struct ScannedFile {
     pub mtime: f64,
     /// Platform file identifier (inode on Unix, creation timestamp fingerprint on Windows).
     pub inode: u64,
+    /// True when Windows marks this entry as an offline / cloud-only placeholder (e.g. OneDrive).
+    pub is_cloud: bool,
 }
 
 /// Non-fatal error encountered while traversing a directory or inspecting an entry.
@@ -272,22 +274,33 @@ pub fn is_windows_special_dir(_meta: &fs::Metadata) -> bool {
     false
 }
 
-/// Reports whether `path` is a Windows cloud-only placeholder (e.g. OneDrive Files On-Demand)
-/// whose body read would stall indexing by triggering an internet download.
+/// Reports whether `meta` marks a Windows cloud-only placeholder (e.g. OneDrive Files On-Demand)
+/// without issuing an additional filesystem metadata syscall.
 #[cfg(windows)]
-pub fn is_cloud_placeholder(path: &Path) -> bool {
+pub fn is_cloud_placeholder_meta(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    let a = meta.file_attributes();
+    (a & (FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+        != 0
+}
+
+/// Non-Windows stub for metadata cloud placeholder detection.
+#[cfg(not(windows))]
+pub fn is_cloud_placeholder_meta(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Reports whether `path` is a Windows cloud-only placeholder (e.g. OneDrive Files On-Demand)
+/// whose body read would stall indexing by triggering an internet download.
+#[cfg(windows)]
+pub fn is_cloud_placeholder(path: &Path) -> bool {
     fs::symlink_metadata(path)
-        .map(|m| {
-            let a = m.file_attributes();
-            (a & (FILE_ATTRIBUTE_OFFLINE
-                | FILE_ATTRIBUTE_RECALL_ON_OPEN
-                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
-                != 0
-        })
+        .map(|m| is_cloud_placeholder_meta(&m))
         .unwrap_or(false)
 }
 
@@ -330,7 +343,152 @@ pub fn scan_roots(roots: &[PathBuf], config: &ScanConfig) -> ScanOutput {
     scan_roots_with_control(roots, config, None, None)
 }
 
-/// Walks all provided root directories with optional cancellation and discovery progress callbacks.
+/// Visits one directory in a single `read_dir` pass (zero extra pre-stat syscalls for ignore files),
+/// appending discovered regular files to `output` and child directories to `child_dirs`.
+fn scan_single_directory(
+    dir: PathBuf,
+    parent_rules: &Arc<LocalIgnoreRules>,
+    config: &ScanConfig,
+    cancel: Option<&AtomicBool>,
+    output: &mut ScanOutput,
+    child_dirs: &mut Vec<(PathBuf, Arc<LocalIgnoreRules>)>,
+) -> usize {
+    let entries_iter = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            output.issues.push(ScanIssue {
+                path: dir,
+                error: AppError::with_source(ErrorKind::Io, "read directory failed", err),
+            });
+            return 0;
+        }
+    };
+
+    let mut raw_entries: Vec<fs::DirEntry> = Vec::new();
+    let mut ignore_paths: Vec<PathBuf> = Vec::new();
+    for entry_res in entries_iter {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return 0;
+        }
+        match entry_res {
+            Ok(e) => {
+                if let Some(name) = e.file_name().to_str() {
+                    if name.eq_ignore_ascii_case(IGNORE_FILE_NAME)
+                        || LEGACY_IGNORE_FILE_NAMES
+                            .iter()
+                            .any(|legacy| name.eq_ignore_ascii_case(legacy))
+                    {
+                        ignore_paths.push(e.path());
+                        output.excluded += 1;
+                        continue;
+                    }
+                }
+                raw_entries.push(e);
+            }
+            Err(err) => {
+                output.issues.push(ScanIssue {
+                    path: dir.clone(),
+                    error: AppError::with_source(ErrorKind::Io, "read directory entry failed", err),
+                });
+            }
+        }
+    }
+
+    let rules = if ignore_paths.is_empty() {
+        Arc::clone(parent_rules)
+    } else {
+        // Load legacy ignore files first, then `.wispseekignore` so current syntax takes precedence.
+        ignore_paths.sort_by_key(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(IGNORE_FILE_NAME))
+        });
+        let mut next = (**parent_rules).clone();
+        for p in &ignore_paths {
+            next.extend_from_file(p);
+        }
+        Arc::new(next)
+    };
+
+    let mut added = 0usize;
+    for entry in raw_entries {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            break;
+        }
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) => {
+                output.issues.push(ScanIssue {
+                    path,
+                    error: AppError::with_source(ErrorKind::Io, "inspect file type failed", err),
+                });
+                continue;
+            }
+        };
+
+        if file_type.is_symlink() {
+            output.symlinks_skipped += 1;
+            continue;
+        }
+
+        if file_type.is_dir() {
+            if let Some(name) = entry.file_name().to_str() {
+                if config.is_dir_excluded(name) || rules.matches_dir(name, &path) {
+                    output.excluded += 1;
+                    continue;
+                }
+            }
+            if let Ok(meta) = entry.metadata() {
+                if is_windows_special_dir(&meta) {
+                    output.symlinks_skipped += 1;
+                    continue;
+                }
+            }
+            child_dirs.push((path, Arc::clone(&rules)));
+            continue;
+        }
+
+        if file_type.is_file() {
+            if let Some(name) = entry.file_name().to_str() {
+                if rules.matches_file(name, &path) {
+                    output.excluded += 1;
+                    continue;
+                }
+            }
+            if config.is_ext_excluded(&path)
+                || crate::secrets::sensitive_path_reason(&path).is_some()
+            {
+                output.excluded += 1;
+                continue;
+            }
+            match entry.metadata() {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        output.symlinks_skipped += 1;
+                        continue;
+                    }
+                    output.files.push(build_scanned_file(path, &meta));
+                    added += 1;
+                }
+                Err(err) => {
+                    output.issues.push(ScanIssue {
+                        path,
+                        error: AppError::with_source(
+                            ErrorKind::Io,
+                            "stat file metadata failed",
+                            err,
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    added
+}
+
+/// Walks all provided root directories with optional cancellation, parallel subtree traversal,
+/// and streaming discovery progress callbacks.
 pub fn scan_roots_with_control(
     roots: &[PathBuf],
     config: &ScanConfig,
@@ -338,8 +496,9 @@ pub fn scan_roots_with_control(
     on_progress: Option<&dyn Fn(usize)>,
 ) -> ScanOutput {
     let mut output = ScanOutput::default();
-    let empty_rules = Rc::new(LocalIgnoreRules::default());
-    let mut stack: Vec<(PathBuf, Rc<LocalIgnoreRules>)> = Vec::new();
+    let empty_rules = Arc::new(LocalIgnoreRules::default());
+    let mut seed_queue: std::collections::VecDeque<(PathBuf, Arc<LocalIgnoreRules>)> =
+        std::collections::VecDeque::new();
     let deduped = deduplicate_roots(roots);
 
     for root in &deduped {
@@ -367,148 +526,135 @@ pub fn scan_roots_with_control(
             continue;
         }
         if meta.is_dir() {
-            stack.push((root.clone(), Rc::clone(&empty_rules)));
+            seed_queue.push_back((root.clone(), Arc::clone(&empty_rules)));
         }
     }
 
+    // Broaden top levels (BFS up to 64 subdirs) so parallel workers balance cleanly across large drives.
+    const PARALLEL_SEED_TARGET: usize = 64;
     let mut next_report = 1_000usize;
-    while let Some((dir, parent_rules)) = stack.pop() {
+    while !seed_queue.is_empty() && seed_queue.len() < PARALLEL_SEED_TARGET {
         if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
-            break;
+            return output;
         }
-        let ignore_file = dir.join(IGNORE_FILE_NAME);
-        let has_legacy = LEGACY_IGNORE_FILE_NAMES
-            .iter()
-            .any(|name| dir.join(name).is_file());
-        let rules = if ignore_file.is_file() || has_legacy {
-            let mut next = (*parent_rules).clone();
-            for legacy_name in LEGACY_IGNORE_FILE_NAMES {
-                let legacy_path = dir.join(legacy_name);
-                if legacy_path.is_file() {
-                    next.extend_from_file(&legacy_path);
-                }
-            }
-            if ignore_file.is_file() {
-                next.extend_from_file(&ignore_file);
-            }
-            Rc::new(next)
-        } else {
-            parent_rules
+        let Some((dir, rules)) = seed_queue.pop_front() else {
+            break;
         };
-
-        let entries = match fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(err) => {
-                output.issues.push(ScanIssue {
-                    path: dir,
-                    error: AppError::with_source(ErrorKind::Io, "read directory failed", err),
-                });
-                continue;
+        let mut children = Vec::new();
+        scan_single_directory(dir, &rules, config, cancel, &mut output, &mut children);
+        for child in children {
+            seed_queue.push_back(child);
+        }
+        if let Some(cb) = on_progress {
+            if output.files.len() >= next_report {
+                cb(output.files.len());
+                next_report = output.files.len() + 1_000;
             }
-        };
+        }
+    }
 
-        for entry_res in entries {
+    if seed_queue.is_empty() {
+        return output;
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2)
+        .min(seed_queue.len());
+
+    if worker_count <= 1 {
+        let mut stack: Vec<(PathBuf, Arc<LocalIgnoreRules>)> = seed_queue.into_iter().collect();
+        while let Some((dir, rules)) = stack.pop() {
             if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
                 break;
             }
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(err) => {
-                    output.issues.push(ScanIssue {
-                        path: dir.clone(),
-                        error: AppError::with_source(
-                            ErrorKind::Io,
-                            "read directory entry failed",
-                            err,
-                        ),
-                    });
-                    continue;
-                }
-            };
-
-            let path = entry.path();
-            let file_type = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(err) => {
-                    output.issues.push(ScanIssue {
-                        path,
-                        error: AppError::with_source(
-                            ErrorKind::Io,
-                            "inspect file type failed",
-                            err,
-                        ),
-                    });
-                    continue;
-                }
-            };
-
-            if file_type.is_symlink() {
-                output.symlinks_skipped += 1;
-                continue;
-            }
-
-            if file_type.is_dir() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if config.is_dir_excluded(name) || rules.matches_dir(name, &path) {
-                        output.excluded += 1;
-                        continue;
-                    }
-                }
-                if let Ok(meta) = entry.metadata() {
-                    if is_windows_special_dir(&meta) {
-                        output.symlinks_skipped += 1;
-                        continue;
-                    }
-                }
-                stack.push((path, Rc::clone(&rules)));
-                continue;
-            }
-
-            if file_type.is_file() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.eq_ignore_ascii_case(IGNORE_FILE_NAME)
-                        || LEGACY_IGNORE_FILE_NAMES
-                            .iter()
-                            .any(|legacy| name.eq_ignore_ascii_case(legacy))
-                        || rules.matches_file(name, &path)
-                    {
-                        output.excluded += 1;
-                        continue;
-                    }
-                }
-                if config.is_ext_excluded(&path)
-                    || crate::secrets::sensitive_path_reason(&path).is_some()
-                {
-                    output.excluded += 1;
-                    continue;
-                }
-                match entry.metadata() {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            output.symlinks_skipped += 1;
-                            continue;
-                        }
-                        output.files.push(build_scanned_file(path, &meta));
-                        if let Some(cb) = on_progress {
-                            if output.files.len() >= next_report {
-                                cb(output.files.len());
-                                next_report = output.files.len() + 1_000;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        output.issues.push(ScanIssue {
-                            path,
-                            error: AppError::with_source(
-                                ErrorKind::Io,
-                                "stat file metadata failed",
-                                err,
-                            ),
-                        });
-                    }
+            scan_single_directory(dir, &rules, config, cancel, &mut output, &mut stack);
+            if let Some(cb) = on_progress {
+                if output.files.len() >= next_report {
+                    cb(output.files.len());
+                    next_report = output.files.len() + 1_000;
                 }
             }
         }
+        return output;
+    }
+
+    let shared_seeds = Mutex::new(Vec::from(seed_queue));
+    let (prog_tx, prog_rx) = mpsc::channel::<usize>();
+    let base_found = output.files.len();
+
+    let worker_outputs: Vec<ScanOutput> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let tx = prog_tx.clone();
+            let seeds_ref = &shared_seeds;
+            handles.push(scope.spawn(move || {
+                let mut local = ScanOutput::default();
+                let mut local_stack: Vec<(PathBuf, Arc<LocalIgnoreRules>)> = Vec::new();
+                let mut unreported = 0usize;
+                loop {
+                    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                        break;
+                    }
+                    let next_seed = seeds_ref.lock().ok().and_then(|mut g| g.pop());
+                    let Some(seed) = next_seed else {
+                        break;
+                    };
+                    local_stack.push(seed);
+                    while let Some((dir, rules)) = local_stack.pop() {
+                        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                            local_stack.clear();
+                            break;
+                        }
+                        let added = scan_single_directory(
+                            dir,
+                            &rules,
+                            config,
+                            cancel,
+                            &mut local,
+                            &mut local_stack,
+                        );
+                        unreported += added;
+                        if unreported >= 500 {
+                            let _ = tx.send(unreported);
+                            unreported = 0;
+                        }
+                    }
+                }
+                if unreported > 0 {
+                    let _ = tx.send(unreported);
+                }
+                local
+            }));
+        }
+        drop(prog_tx);
+
+        // Drain live progress on the caller thread so non-Sync `on_progress` closures work safely.
+        let mut total_found = base_found;
+        for delta in prog_rx {
+            total_found += delta;
+            if let Some(cb) = on_progress {
+                if total_found >= next_report {
+                    cb(total_found);
+                    next_report = total_found + 1_000;
+                }
+            }
+        }
+
+        let mut parts = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                parts.push(part);
+            }
+        }
+        parts
+    });
+
+    for mut part in worker_outputs {
+        output.files.append(&mut part.files);
+        output.symlinks_skipped += part.symlinks_skipped;
+        output.excluded += part.excluded;
+        output.issues.append(&mut part.issues);
     }
 
     output
@@ -527,6 +673,7 @@ fn build_scanned_file(path: PathBuf, meta: &fs::Metadata) -> ScannedFile {
         size: meta.len(),
         mtime,
         inode: file_inode_fingerprint(meta),
+        is_cloud: is_cloud_placeholder_meta(meta),
     }
 }
 

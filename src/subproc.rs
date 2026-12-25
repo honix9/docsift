@@ -3,7 +3,8 @@
 use std::fs::File;
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -229,6 +230,221 @@ pub fn run_subprocess_extract(
     }
 }
 
+/// Maximum number of extraction requests served by one persistent worker before proactive recycle
+/// (prevents unbounded native heap fragmentation inside third-party DLLs such as `pdfium.dll`).
+const MAX_TASKS_PER_PERSISTENT_WORKER: usize = 250;
+
+struct LiveWorkerProcess {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<io::Result<ExtractResponse>>,
+    #[cfg(windows)]
+    _job_guard: Option<JobObjectGuard>,
+    handled: usize,
+}
+
+impl LiveWorkerProcess {
+    fn spawn(worker_exe: &Path) -> Result<Self, AppError> {
+        let mut child = background_command(worker_exe)
+            .arg("--extract-worker-batch")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                AppError::with_source(
+                    ErrorKind::Internal,
+                    "spawn persistent extractor worker failed",
+                    err,
+                )
+            })?;
+
+        #[cfg(windows)]
+        let _job_guard = attach_windows_memory_job(&child, DEFAULT_SUBPROC_MEM_LIMIT);
+
+        let stdin = child.stdin.take().ok_or_else(|| {
+            AppError::new(ErrorKind::Internal, "persistent worker stdin unavailable")
+        })?;
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            AppError::new(ErrorKind::Internal, "persistent worker stdout unavailable")
+        })?;
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || loop {
+            match read_frame::<_, ExtractResponse>(&mut stdout) {
+                Ok(resp) => {
+                    if tx.send(Ok(resp)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    break;
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            rx,
+            #[cfg(windows)]
+            _job_guard,
+            handled: 0,
+        })
+    }
+
+    fn terminate(mut self) {
+        // Close stdin first so healthy workers exit cleanly on EOF.
+        drop(self.stdin);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn kill_now(mut self) {
+        drop(self.stdin);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Reusable isolated extractor subprocess that keeps OS crash/OOM/timeout isolation
+/// while avoiding per-file `CreateProcessW` and DLL reload overhead during bulk indexing.
+pub struct PersistentWorker {
+    worker_exe: PathBuf,
+    live: Option<LiveWorkerProcess>,
+}
+
+impl PersistentWorker {
+    /// Creates a lazy persistent worker backed by `worker_exe`.
+    pub fn new(worker_exe: PathBuf) -> Self {
+        Self {
+            worker_exe,
+            live: None,
+        }
+    }
+
+    /// Returns the OS process ID of the currently active worker child, if spawned.
+    pub fn current_pid(&self) -> Option<u32> {
+        self.live.as_ref().map(|w| w.child.id())
+    }
+
+    /// Extracts `file_path` inside the isolated persistent worker with hard timeout protection.
+    /// Automatically respawns a fresh worker if a previous file caused a crash, OOM, or timeout,
+    /// and proactively recycles after `MAX_TASKS_PER_PERSISTENT_WORKER` files.
+    pub fn extract(
+        &mut self,
+        file_path: &Path,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<ExtractResponse, AppError> {
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|w| w.handled >= MAX_TASKS_PER_PERSISTENT_WORKER)
+        {
+            if let Some(old) = self.live.take() {
+                old.terminate();
+            }
+        }
+
+        if self.live.is_none() {
+            self.live = Some(LiveWorkerProcess::spawn(&self.worker_exe)?);
+        }
+
+        let req = ExtractRequest {
+            task: "extract".to_string(),
+            path: file_path.to_string_lossy().into_owned(),
+            max_bytes,
+        };
+
+        let write_err = {
+            let live = self.live.as_mut().expect("worker just initialized");
+            write_frame(&mut live.stdin, &req).err()
+        };
+        if write_err.is_some() {
+            // Worker likely died between tasks; respawn once cleanly and retry write.
+            if let Some(dead) = self.live.take() {
+                dead.kill_now();
+            }
+            self.live = Some(LiveWorkerProcess::spawn(&self.worker_exe)?);
+            let live = self.live.as_mut().expect("worker respawned");
+            if let Err(err) = write_frame(&mut live.stdin, &req) {
+                if let Some(dead) = self.live.take() {
+                    dead.kill_now();
+                }
+                return Err(AppError::with_source(
+                    ErrorKind::Internal,
+                    "write request frame to persistent worker failed",
+                    err,
+                ));
+            }
+        }
+
+        let recv_res = {
+            let live = self.live.as_ref().expect("worker active");
+            live.rx.recv_timeout(timeout)
+        };
+
+        match recv_res {
+            Ok(Ok(resp)) => {
+                if let Some(live) = self.live.as_mut() {
+                    live.handled += 1;
+                }
+                Ok(resp)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(hung) = self.live.take() {
+                    hung.kill_now();
+                }
+                Err(AppError::new(
+                    ErrorKind::Timeout,
+                    format!("extractor worker timed out after {}s", timeout.as_secs()),
+                ))
+            }
+            Ok(Err(err)) => {
+                if let Some(dead) = self.live.take() {
+                    dead.kill_now();
+                }
+                Err(AppError::with_source(
+                    ErrorKind::Internal,
+                    "persistent extractor worker crashed or closed stream",
+                    err,
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(dead) = self.live.take() {
+                    dead.kill_now();
+                }
+                Err(AppError::new(
+                    ErrorKind::Internal,
+                    "persistent extractor worker terminated unexpectedly",
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for PersistentWorker {
+    fn drop(&mut self) {
+        if let Some(live) = self.live.take() {
+            live.terminate();
+        }
+    }
+}
+
 /// Entrypoint executed when `wispseek --extract-worker` is launched as an isolated subprocess.
 pub fn run_worker_stdio() -> i32 {
     let mut stdin = io::stdin().lock();
@@ -243,11 +459,42 @@ pub fn run_worker_stdio() -> i32 {
         }
     };
 
-    let resp = dispatch_extraction(Path::new(&req.path), req.max_bytes);
+    let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_extraction(Path::new(&req.path), req.max_bytes)
+    }))
+    .unwrap_or_else(|_| err_response("internal", "extractor panicked safely"));
     if write_frame(&mut stdout, &resp).is_err() {
         return 1;
     }
     0
+}
+
+/// Persistent batch worker entrypoint (`wispseek --extract-worker-batch`).
+/// Serves framed requests sequentially over stdio until stdin reaches EOF.
+pub fn run_worker_batch_stdio() -> i32 {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+
+    loop {
+        let req: ExtractRequest = match read_frame(&mut stdin) {
+            Ok(r) => r,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return 0,
+            Err(err) => {
+                let resp = err_response("parse", format!("invalid request frame: {err}"));
+                let _ = write_frame(&mut stdout, &resp);
+                return 0;
+            }
+        };
+
+        let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dispatch_extraction(Path::new(&req.path), req.max_bytes)
+        }))
+        .unwrap_or_else(|_| err_response("internal", "extractor panicked safely"));
+
+        if write_frame(&mut stdout, &resp).is_err() {
+            return 1;
+        }
+    }
 }
 
 /// Executes the format-specific extraction inside the worker process without panicking.
@@ -2563,6 +2810,11 @@ pub fn current_worker_executable() -> Option<PathBuf> {
 
 #[cfg(windows)]
 struct JobObjectGuard(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: A Windows Job Object kernel handle is owned exclusively by this guard and may
+// safely be moved across threads and closed via `CloseHandle` from any thread in the process.
+#[cfg(windows)]
+unsafe impl Send for JobObjectGuard {}
 
 #[cfg(windows)]
 impl Drop for JobObjectGuard {

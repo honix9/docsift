@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use regex::RegexBuilder;
@@ -23,7 +24,8 @@ use crate::rerank::{
 };
 use crate::scanner::{scan_roots_with_control, ScanConfig, ScannedFile};
 use crate::subproc::{
-    current_worker_executable, run_subprocess_extract, ArchiveEntry, DEFAULT_SUBPROC_TIMEOUT,
+    current_worker_executable, run_subprocess_extract, ArchiveEntry, PersistentWorker,
+    DEFAULT_SUBPROC_TIMEOUT,
 };
 use crate::tokenizer::{
     contains_any_whole_term, filename_fts_tokens, fts_tokens, highlight_regex_span, highlight_span,
@@ -44,8 +46,14 @@ pub const STATUS_SKIPPED: i64 = 1;
 /// Status value for a file that failed extraction with an error.
 pub const STATUS_ERROR: i64 = 2;
 
-/// Number of changed files processed per bounded parallel batch to keep memory low.
-const BATCH_CHUNK_SIZE: usize = 512;
+/// Number of filename-only fallback files committed per transaction (ultra-fast zero-body lane).
+const NAME_ONLY_BATCH_CHUNK_SIZE: usize = 2_000;
+/// Number of pure-text/code files committed per transaction (in-process high-throughput lane).
+const TEXT_FAST_BATCH_CHUNK_SIZE: usize = 512;
+/// Number of Office/PDF/Archive documents processed per persistent-worker batch for responsive progress & cancel.
+const DOC_WORKER_BATCH_CHUNK_SIZE: usize = 64;
+/// Periodic non-blocking WAL checkpoint cadence (in committed rows) to prevent WAL bloat on huge scans.
+const WAL_CHECKPOINT_INTERVAL: usize = 5_000;
 
 /// Maximum bytes read from disk when generating a context snippet on demand.
 const SNIPPET_READ_LIMIT: usize = 256 * 1024;
@@ -1519,7 +1527,9 @@ impl Store {
 
         let existing = self.load_existing_files()?;
         let mut alive: HashSet<String> = HashSet::with_capacity(scan_out.files.len());
-        let mut fast_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
+        let mut name_only_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
+        let mut fast_text_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
+        let mut fast_doc_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
         let mut slow_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
 
         for file in scan_out.files {
@@ -1529,10 +1539,16 @@ impl Store {
             }
 
             let routed = route_extractor(&file.path);
-            let needs_body = routed.is_some_and(|k| self.enabled_formats.allows(k));
+            let is_tiny_image =
+                matches!(routed, Some(ExtractorKind::Image)) && file.size < self.min_image_bytes;
+            let needs_body = !file.is_cloud
+                && !is_tiny_image
+                && routed.is_some_and(|k| self.enabled_formats.allows(k));
             let is_heavy = needs_body
                 && (matches!(routed, Some(ExtractorKind::Image))
                     || file.size >= HEAVY_FILE_THRESHOLD_BYTES);
+            let is_pure_text =
+                needs_body && !is_heavy && matches!(routed, Some(ExtractorKind::Text));
 
             if let Some(prev) = existing.get(&path_str) {
                 let mut unchanged = prev.size == file.size as i64
@@ -1551,15 +1567,23 @@ impl Store {
                 if unchanged {
                     continue;
                 }
-                if is_heavy {
+                if !needs_body {
+                    name_only_lane.push((file, path_str, Some(prev.id)));
+                } else if is_heavy {
                     slow_lane.push((file, path_str, Some(prev.id)));
+                } else if is_pure_text {
+                    fast_text_lane.push((file, path_str, Some(prev.id)));
                 } else {
-                    fast_lane.push((file, path_str, Some(prev.id)));
+                    fast_doc_lane.push((file, path_str, Some(prev.id)));
                 }
+            } else if !needs_body {
+                name_only_lane.push((file, path_str, None));
             } else if is_heavy {
                 slow_lane.push((file, path_str, None));
+            } else if is_pure_text {
+                fast_text_lane.push((file, path_str, None));
             } else {
-                fast_lane.push((file, path_str, None));
+                fast_doc_lane.push((file, path_str, None));
             }
         }
 
@@ -1569,7 +1593,7 @@ impl Store {
         }
 
         let worker_count = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
+            .map(|n| n.get().clamp(1, 6))
             .unwrap_or(2);
         let opts = PrepareOptions {
             max_bytes: self.max_bytes,
@@ -1580,18 +1604,27 @@ impl Store {
             subproc_timeout: self.subproc_timeout,
         };
 
-        let total_work = fast_lane.len() + slow_lane.len();
+        let total_work =
+            name_only_lane.len() + fast_text_lane.len() + fast_doc_lane.len() + slow_lane.len();
         let mut done_work = 0usize;
+        let mut since_checkpoint = 0usize;
 
-        // Lane 1: Fast lane (text, code, Office/WPS/OFD/ebooks, standard PDFs)
-        for chunk in fast_lane.chunks(BATCH_CHUNK_SIZE) {
+        // Lane 0: Ultra-fast filename-only index lane (zero subprocesses, 2000-row batches).
+        // Ensures full-disk filename/pinyin search becomes usable within seconds before heavy docs finish.
+        let empty_pool: Vec<Mutex<PersistentWorker>> = Vec::new();
+        for chunk in name_only_lane.chunks(NAME_ONLY_BATCH_CHUNK_SIZE) {
             if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
                 stats.cancelled = true;
                 break;
             }
-            let prepared = prepare_batch_parallel(chunk, &opts, worker_count);
+            let prepared = prepare_batch_parallel(chunk, &opts, worker_count, &empty_pool);
             self.commit_prepared_batch(&prepared, &mut stats)?;
             done_work += chunk.len();
+            since_checkpoint += chunk.len();
+            if since_checkpoint >= WAL_CHECKPOINT_INTERVAL {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                since_checkpoint = 0;
+            }
             if let Some(cb) = on_progress {
                 let secs = t_start.elapsed().as_secs_f64().max(0.001);
                 cb(ScanProgress {
@@ -1606,6 +1639,82 @@ impl Store {
             }
         }
 
+        // Lane 1: High-throughput pure text & code lane (in-process, 512-row batches).
+        if !stats.cancelled {
+            for chunk in fast_text_lane.chunks(TEXT_FAST_BATCH_CHUNK_SIZE) {
+                if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                    stats.cancelled = true;
+                    break;
+                }
+                let prepared = prepare_batch_parallel(chunk, &opts, worker_count, &empty_pool);
+                self.commit_prepared_batch(&prepared, &mut stats)?;
+                done_work += chunk.len();
+                since_checkpoint += chunk.len();
+                if since_checkpoint >= WAL_CHECKPOINT_INTERVAL {
+                    let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    since_checkpoint = 0;
+                }
+                if let Some(cb) = on_progress {
+                    let secs = t_start.elapsed().as_secs_f64().max(0.001);
+                    cb(ScanProgress {
+                        phase: ScanPhase::FastLane,
+                        done: done_work,
+                        total: total_work,
+                        indexed: stats.indexed,
+                        updated: stats.updated,
+                        skipped: stats.skipped,
+                        rate_fps: done_work as f64 / secs,
+                    });
+                }
+            }
+        }
+
+        // Persistent isolated worker pool shared across Lane 2 & Lane 3 (eliminates per-file CreateProcessW).
+        let pool_size = worker_count.min(4);
+        let worker_pool: Vec<Mutex<PersistentWorker>> =
+            if !stats.cancelled && (!fast_doc_lane.is_empty() || !slow_lane.is_empty()) {
+                opts.worker_exe
+                    .as_ref()
+                    .map(|exe| {
+                        (0..pool_size)
+                            .map(|_| Mutex::new(PersistentWorker::new(exe.clone())))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+        // Lane 2: Office/WPS/OFD/PDF/Archive lane (< 4 MiB) via persistent isolated worker pool.
+        if !stats.cancelled {
+            for chunk in fast_doc_lane.chunks(DOC_WORKER_BATCH_CHUNK_SIZE) {
+                if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                    stats.cancelled = true;
+                    break;
+                }
+                let prepared = prepare_batch_parallel(chunk, &opts, worker_count, &worker_pool);
+                self.commit_prepared_batch(&prepared, &mut stats)?;
+                done_work += chunk.len();
+                since_checkpoint += chunk.len();
+                if since_checkpoint >= WAL_CHECKPOINT_INTERVAL {
+                    let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    since_checkpoint = 0;
+                }
+                if let Some(cb) = on_progress {
+                    let secs = t_start.elapsed().as_secs_f64().max(0.001);
+                    cb(ScanProgress {
+                        phase: ScanPhase::FastLane,
+                        done: done_work,
+                        total: total_work,
+                        indexed: stats.indexed,
+                        updated: stats.updated,
+                        skipped: stats.skipped,
+                        rate_fps: done_work as f64 / secs,
+                    });
+                }
+            }
+        }
+
         // Lane 2: Slow lane (image OCR & heavy files >= 4 MiB) in smaller responsive chunks
         if !stats.cancelled {
             for chunk in slow_lane.chunks(32) {
@@ -1613,9 +1722,15 @@ impl Store {
                     stats.cancelled = true;
                     break;
                 }
-                let prepared = prepare_batch_parallel(chunk, &opts, worker_count.min(4));
+                let prepared =
+                    prepare_batch_parallel(chunk, &opts, worker_count.min(4), &worker_pool);
                 self.commit_prepared_batch(&prepared, &mut stats)?;
                 done_work += chunk.len();
+                since_checkpoint += chunk.len();
+                if since_checkpoint >= WAL_CHECKPOINT_INTERVAL {
+                    let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    since_checkpoint = 0;
+                }
                 if let Some(cb) = on_progress {
                     let secs = t_start.elapsed().as_secs_f64().max(0.001);
                     cb(ScanProgress {
@@ -1630,6 +1745,9 @@ impl Store {
                 }
             }
         }
+
+        // Drop persistent worker pool promptly so idle workers exit cleanly before cleanup SQL.
+        drop(worker_pool);
 
         if !stats.cancelled {
             let missing_ids: Vec<i64> = existing
@@ -1780,6 +1898,7 @@ impl Store {
             size: meta.len(),
             mtime,
             inode,
+            is_cloud: crate::scanner::is_cloud_placeholder_meta(&meta),
         };
         stats.seen = 1;
 
@@ -1791,7 +1910,7 @@ impl Store {
             worker_exe: self.worker_exe.clone(),
             subproc_timeout: self.subproc_timeout,
         };
-        let prepared = vec![prepare_single(scanned, path_str, existing_id, &opts)];
+        let prepared = vec![prepare_single(scanned, path_str, existing_id, &opts, None)];
         self.commit_prepared_batch(&prepared, &mut stats)?;
         Ok(stats)
     }
@@ -3503,11 +3622,12 @@ fn prepare_single(
     path_str: String,
     existing_id: Option<i64>,
     opts: &PrepareOptions,
+    persistent_worker: Option<&mut PersistentWorker>,
 ) -> PreparedDoc {
     let routed = route_extractor(&file.path);
     let ext_group = ext_group_label(routed);
     let name_tokens = filename_tokens(&file.path);
-    let is_cloud = crate::scanner::is_cloud_placeholder(&file.path);
+    let is_cloud = file.is_cloud;
     let needs_body = !is_cloud && routed.is_some_and(|k| opts.enabled_formats.allows(k));
     let fast_hash =
         if needs_body && opts.fast_hash_enabled && file.size >= FAST_HASH_THRESHOLD_BYTES {
@@ -3565,13 +3685,20 @@ fn prepare_single(
                         ),
                         image_meta: meta,
                     }
-                } else if let Some(exe) = opts.worker_exe.as_deref() {
-                    match run_subprocess_extract(
-                        exe,
-                        &file.path,
-                        opts.max_bytes,
-                        opts.subproc_timeout,
-                    ) {
+                } else if persistent_worker.is_some() || opts.worker_exe.is_some() {
+                    let extract_res = if let Some(pw) = persistent_worker {
+                        pw.extract(&file.path, opts.max_bytes, opts.subproc_timeout)
+                    } else if let Some(exe) = opts.worker_exe.as_deref() {
+                        run_subprocess_extract(
+                            exe,
+                            &file.path,
+                            opts.max_bytes,
+                            opts.subproc_timeout,
+                        )
+                    } else {
+                        unreachable!()
+                    };
+                    match extract_res {
                         Ok(resp) if resp.ok => {
                             let (clean, _) = crate::secrets::redact_secrets(&resp.text);
                             DocOutcome::Indexed {
@@ -3650,23 +3777,54 @@ fn prepare_batch_parallel(
     items: &[(ScannedFile, String, Option<i64>)],
     opts: &PrepareOptions,
     workers: usize,
+    worker_pool: &[Mutex<PersistentWorker>],
 ) -> Vec<PreparedDoc> {
-    if items.len() < 32 || workers <= 1 {
+    if items.len() < 8 || workers <= 1 {
+        if let Some(slot) = worker_pool.first() {
+            if let Ok(mut pw) = slot.lock() {
+                return items
+                    .iter()
+                    .map(|(f, p, id)| {
+                        prepare_single(f.clone(), p.clone(), *id, opts, Some(&mut pw))
+                    })
+                    .collect();
+            }
+        }
         return items
             .iter()
-            .map(|(f, p, id)| prepare_single(f.clone(), p.clone(), *id, opts))
+            .map(|(f, p, id)| prepare_single(f.clone(), p.clone(), *id, opts, None))
             .collect();
     }
 
-    let chunk_len = items.len().div_ceil(workers);
+    let eff_workers = if worker_pool.is_empty() {
+        workers
+    } else {
+        workers.min(worker_pool.len())
+    };
+    let chunk_len = items.len().div_ceil(eff_workers);
     let mut results: Vec<PreparedDoc> = Vec::with_capacity(items.len());
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for slice in items.chunks(chunk_len) {
+        for (slot_idx, slice) in items.chunks(chunk_len).enumerate() {
+            let worker_slot = if worker_pool.is_empty() {
+                None
+            } else {
+                Some(&worker_pool[slot_idx % worker_pool.len()])
+            };
             handles.push(scope.spawn(move || {
+                if let Some(slot) = worker_slot {
+                    if let Ok(mut pw) = slot.lock() {
+                        return slice
+                            .iter()
+                            .map(|(f, p, id)| {
+                                prepare_single(f.clone(), p.clone(), *id, opts, Some(&mut pw))
+                            })
+                            .collect::<Vec<_>>();
+                    }
+                }
                 slice
                     .iter()
-                    .map(|(f, p, id)| prepare_single(f.clone(), p.clone(), *id, opts))
+                    .map(|(f, p, id)| prepare_single(f.clone(), p.clone(), *id, opts, None))
                     .collect::<Vec<_>>()
             }));
         }
