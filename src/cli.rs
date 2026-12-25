@@ -30,6 +30,7 @@ pub const fn usage_text() -> &'static str {
         "  reset    One-click clear of all indexed entries while keeping settings\n",
         "  optimize Compact FTS5 inverted index segments and VACUUM SQLite database\n",
         "  embed    Build or refresh persistent local document vectors (loopback server)\n",
+        "  diff     Cross-format document diff (e.g. .docx vs .pdf, .wps vs .md)\n",
         "  update   Check GitHub Releases for a newer WispSeek version (opt-in, HTTPS only)\n",
         "  doctor   Run self-diagnostics on runtime capabilities and SQLite index health\n",
         "  direct   Zero-write streaming text search over a directory (no index DB)\n",
@@ -67,6 +68,7 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
         "reset" => run_reset(&args[1..], stdout, stderr),
         "optimize" => run_optimize(&args[1..], stdout, stderr),
         "embed" => run_embed(&args[1..], stdout, stderr),
+        "diff" => run_diff(&args[1..], stdout, stderr),
         "update" => run_update(&args[1..], stdout, stderr),
         "doctor" => run_doctor(&args[1..], stdout, stderr),
         "direct" => run_direct(&args[1..], stdout, stderr),
@@ -77,6 +79,120 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
             let _ = writeln!(stderr, "unknown command \"{unknown}\"\n");
             let _ = stderr.write_all(usage_text().as_bytes());
             2
+        }
+    }
+}
+
+fn run_diff<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut as_json = false;
+    let mut as_markdown = false;
+    let mut exact_ws = false;
+    let mut en = false;
+
+    for a in args {
+        match a.as_ref() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek diff <left_file> <right_file> [--json] [--markdown] [--exact-ws] [--en]\n\
+                     Compares two documents across any supported formats (.docx/.wps/.pdf/.ofd/.xlsx/.md/.txt...)."
+                );
+                return 0;
+            }
+            "--json" => as_json = true,
+            "--markdown" | "--md" => as_markdown = true,
+            "--exact-ws" => exact_ws = true,
+            "--en" => en = true,
+            other if !other.starts_with('-') => paths.push(PathBuf::from(other)),
+            other => {
+                let _ = writeln!(stderr, "unknown flag for diff: {other}");
+                return 2;
+            }
+        }
+    }
+
+    if paths.len() != 2 {
+        let _ = writeln!(
+            stderr,
+            "diff requires exactly two file paths: wispseek diff <left_file> <right_file>"
+        );
+        return 2;
+    }
+
+    let opts = crate::diff::DiffOptions {
+        ignore_whitespace: !exact_ws,
+        ignore_blank_lines: !exact_ws,
+        context_lines: 3,
+    };
+
+    match crate::diff::diff_files(&paths[0], &paths[1], None, opts) {
+        Ok(report) => {
+            if as_json {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else if as_markdown {
+                let _ = stdout.write_all(report.to_markdown(en).as_bytes());
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "WispSeek Diff: {} [{}] <-> {} [{}]",
+                    report.left.file_name,
+                    report.left.format_label,
+                    report.right.file_name,
+                    report.right.format_label
+                );
+                let _ = writeln!(
+                    stdout,
+                    "Similarity: {:.1}% | {} hunks | +{} added | -{} removed | ~{} modified | {} unchanged",
+                    report.stats.similarity_pct,
+                    report.stats.hunk_count,
+                    report.stats.added_lines,
+                    report.stats.removed_lines,
+                    report.stats.changed_lines,
+                    report.stats.unchanged_lines
+                );
+                if report.is_identical() {
+                    let _ = writeln!(stdout, "(No differences found)");
+                } else {
+                    for item in report.visible_items(true, opts.context_lines) {
+                        match item {
+                            crate::diff::DisplayItem::Folded { hidden_lines, .. } => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "... ({hidden_lines} unchanged lines folded) ..."
+                                );
+                            }
+                            crate::diff::DisplayItem::Row(idx) => {
+                                let row = &report.rows[idx];
+                                match row.kind {
+                                    crate::diff::DiffRowKind::Equal => {
+                                        let _ = writeln!(stdout, "  {}", row.left_text);
+                                    }
+                                    crate::diff::DiffRowKind::Removed => {
+                                        let _ = writeln!(stdout, "- {}", row.left_text);
+                                    }
+                                    crate::diff::DiffRowKind::Added => {
+                                        let _ = writeln!(stdout, "+ {}", row.right_text);
+                                    }
+                                    crate::diff::DiffRowKind::Changed => {
+                                        let _ = writeln!(stdout, "- {}", row.left_text);
+                                        let _ = writeln!(stdout, "+ {}", row.right_text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "diff failed: {err}");
+            1
         }
     }
 }

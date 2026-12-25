@@ -8,6 +8,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod diff_ui;
+#[cfg(windows)]
 mod drag;
 #[cfg(windows)]
 mod facets;
@@ -348,6 +350,8 @@ mod win_gui {
     const ID_BTN_PFIND_PREV: usize = 145;
     const ID_BTN_PFIND_NEXT: usize = 146;
     const ID_BTN_PFIND_CLOSE: usize = 147;
+    const ID_BTN_DOC_DIFF: usize = 148;
+    const ID_BTN_DOC_DIFF_TOOL: usize = 149;
 
     // Popup menu command IDs
     const ID_DATE_MENU_BASE: usize = 160;
@@ -370,6 +374,9 @@ mod win_gui {
     const ID_CTX_COPY_FILE: usize = 227;
     const ID_CTX_COPY_MD_CITE: usize = 228;
     const ID_CTX_COPY_FOR_AI: usize = 229;
+    const ID_CTX_DIFF_SELECTED: usize = 230;
+    const ID_CTX_DIFF_SUGGESTED: usize = 231;
+    const ID_CTX_DIFF_PICK: usize = 232;
     const ID_HISTORY_BASE: usize = 250;
     const ID_SYNTAX_BASE: usize = 275;
     const ID_VIEW_ADD: usize = 285;
@@ -648,6 +655,8 @@ mod win_gui {
         hwnd_btn_next: HWND,
         hwnd_btn_open_dir: HWND,
         hwnd_btn_copy_all: HWND,
+        hwnd_btn_doc_diff: HWND,
+        ctx_diff_suggested_path: Option<PathBuf>,
         hwnd_preview: HWND,
         hwnd_thumb: HWND,
         // Typography scale
@@ -883,6 +892,10 @@ mod win_gui {
             .windows(2)
             .find(|w| w[0] == "--path")
             .map(|w| w[1].clone());
+        let initial_diff = cli_args
+            .windows(3)
+            .find(|w| w[0] == "--diff")
+            .map(|w| (PathBuf::from(&w[1]), PathBuf::from(&w[2])));
         let cleanup_old_arg = cli_args.iter().any(|a| a == "--cleanup-old");
 
         // Clean up any leftover `.old` portable-update binaries in background (zero startup stall).
@@ -1556,6 +1569,20 @@ mod win_gui {
                 hinstance,
                 null(),
             );
+            let hwnd_btn_doc_diff = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("对比").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                60,
+                28,
+                hwnd,
+                ID_BTN_DOC_DIFF as _,
+                hinstance,
+                null(),
+            );
 
             // Document Reader Pane (RichEdit with automatic word wrap so highlights never hide off right edge)
             let preview_cls = if rich_edit_loaded {
@@ -1650,6 +1677,7 @@ mod win_gui {
                 hwnd_btn_next,
                 hwnd_btn_open_dir,
                 hwnd_btn_copy_all,
+                hwnd_btn_doc_diff,
             ] {
                 SendMessageW(ctrl, WM_SETFONT, font_small as usize, 1);
             }
@@ -1701,6 +1729,7 @@ mod win_gui {
                 hwnd_btn_next,
                 hwnd_btn_open_dir,
                 hwnd_btn_copy_all,
+                hwnd_btn_doc_diff,
             ] {
                 let prev =
                     SetWindowLongPtrW(b, GWLP_WNDPROC, btn_subclass_proc as *const () as isize);
@@ -1837,6 +1866,8 @@ mod win_gui {
                     hwnd_btn_next,
                     hwnd_btn_open_dir,
                     hwnd_btn_copy_all,
+                    hwnd_btn_doc_diff,
+                    ctx_diff_suggested_path: None,
                     hwnd_preview,
                     hwnd_thumb,
                     font_body,
@@ -1873,7 +1904,18 @@ mod win_gui {
             }
             refresh_index_counts();
             schedule_opt_in_auto_update_check();
-            SetFocus(hwnd_search);
+            if let Some((ref dl, ref dr)) = initial_diff {
+                crate::diff_ui::open_diff_window(
+                    hwnd,
+                    Some(dl.clone()),
+                    Some(dr.clone()),
+                    init_dark_mode,
+                    init_lang.is_en(),
+                    dpi,
+                );
+            } else {
+                SetFocus(hwnd_search);
+            }
 
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -3413,7 +3455,10 @@ mod win_gui {
             return;
         }
 
-        let is_dossier_action = matches!(id, ID_BTN_OPEN_FILE | ID_BTN_OPEN_DIR | ID_BTN_COPY_ALL);
+        let is_dossier_action = matches!(
+            id,
+            ID_BTN_OPEN_FILE | ID_BTN_DOC_DIFF | ID_BTN_OPEN_DIR | ID_BTN_COPY_ALL
+        );
         let is_ghost = is_dossier_action
             || matches!(
                 id,
@@ -3943,6 +3988,7 @@ mod win_gui {
                 shows.push((st.hwnd_thumb, SW_HIDE));
                 for h_ctrl in [
                     st.hwnd_btn_open_file,
+                    st.hwnd_btn_doc_diff,
                     st.hwnd_btn_open_dir,
                     st.hwnd_btn_copy_all,
                     st.hwnd_btn_mode_full,
@@ -4068,18 +4114,22 @@ mod win_gui {
 
                 let d_act_h = dip(26, d);
                 let d_act_y = dos_top + dip(10, d);
-                let w_copy = dip(64, d);
-                let w_dir = dip(64, d);
+                let w_copy = dip(56, d);
+                let w_dir = dip(56, d);
+                let w_diff = dip(56, d);
                 let w_open = dip(72, d);
                 let agap = dip(6, d);
                 let rpad = dip(16, d);
                 let ax_copy = preview_right - rpad - w_copy;
                 let ax_dir = ax_copy - agap - w_dir;
-                let ax_open = ax_dir - agap - w_open;
+                let ax_diff = ax_dir - agap - w_diff;
+                let ax_open = ax_diff - agap - w_open;
                 moves.push((st.hwnd_btn_open_file, ax_open, d_act_y, w_open, d_act_h));
+                moves.push((st.hwnd_btn_doc_diff, ax_diff, d_act_y, w_diff, d_act_h));
                 moves.push((st.hwnd_btn_open_dir, ax_dir, d_act_y, w_dir, d_act_h));
                 moves.push((st.hwnd_btn_copy_all, ax_copy, d_act_y, w_copy, d_act_h));
                 shows.push((st.hwnd_btn_open_file, SW_SHOW));
+                shows.push((st.hwnd_btn_doc_diff, SW_SHOW));
                 shows.push((st.hwnd_btn_open_dir, SW_SHOW));
                 shows.push((st.hwnd_btn_copy_all, SW_SHOW));
 
@@ -4650,7 +4700,7 @@ mod win_gui {
                 let mut tx = dh.left + pad;
                 let line1_top = dh.top + dip(8, d);
                 let line1_bot = line1_top + dip(24, d);
-                let action_reserve = dip(232, d);
+                let action_reserve = dip(284, d);
                 let title_max_r = (dh.right - action_reserve).max(tx + dip(80, d));
 
                 if !st.inspector_badge_path.is_empty() {
@@ -5366,6 +5416,7 @@ mod win_gui {
             null_mut(),
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
         );
+        crate::diff_ui::sync_diff_theme(dark);
     }
 
     unsafe fn set_column_title(hwnd_list: HWND, idx: i32, title: &str) {
@@ -5430,6 +5481,7 @@ mod win_gui {
                 st.hwnd_btn_next,
                 st.hwnd_btn_open_dir,
                 st.hwnd_btn_copy_all,
+                st.hwnd_btn_doc_diff,
                 st.hwnd_list,
             ))
         });
@@ -5461,6 +5513,7 @@ mod win_gui {
             h_next,
             h_open_dir,
             h_copy,
+            h_doc_diff,
             h_list,
         )) = snap
         else {
@@ -5533,6 +5586,7 @@ mod win_gui {
         set_window_text(h_next, if en { "Next" } else { "下一处" });
         set_window_text(h_open_dir, if en { "Folder" } else { "目录" });
         set_window_text(h_copy, if en { "Copy" } else { "复制" });
+        set_window_text(h_doc_diff, if en { "Diff" } else { "对比" });
 
         let col_titles = if en {
             [
@@ -5661,6 +5715,7 @@ mod win_gui {
                 st.hwnd_btn_next,
                 st.hwnd_btn_open_dir,
                 st.hwnd_btn_copy_all,
+                st.hwnd_btn_doc_diff,
             ))
         });
         let Some((
@@ -5683,6 +5738,7 @@ mod win_gui {
             h_next,
             h_dir,
             h_copy,
+            h_diff,
         )) = snap
         else {
             return;
@@ -5705,11 +5761,12 @@ mod win_gui {
         EnableWindow(h_next, i32::from(has_matches));
         EnableWindow(h_dir, i32::from(has_sel));
         EnableWindow(h_copy, i32::from(has_sel));
+        EnableWindow(h_diff, i32::from(has_sel));
         EnableWindow(h_pg_prev, i32::from(can_pg_prev));
         EnableWindow(h_pg_next, i32::from(can_pg_next));
         for h in [
             h_open, h_mfull, h_mmatch, h_mvis, h_pg_prev, h_pg_next, h_ml, h_prev, h_next, h_dir,
-            h_copy,
+            h_copy, h_diff,
         ] {
             InvalidateRect(h, null(), 0);
         }
@@ -5859,6 +5916,13 @@ mod win_gui {
                 });
             }
             return true;
+        }
+        if vk == b'D' as u16 && (GetKeyState(VK_CONTROL as i32) & (0x8000u16 as i16)) != 0 {
+            let main_hwnd = STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd_main));
+            if let Some(h) = main_hwnd {
+                open_diff_for_current_selection(h);
+                return true;
+            }
         }
         if vk == VK_F3 {
             let shift = (GetKeyState(VK_SHIFT as i32) & (0x8000u16 as i16)) != 0;
@@ -8201,6 +8265,17 @@ mod win_gui {
         AppendMenuW(
             menu,
             MF_STRING,
+            ID_BTN_DOC_DIFF_TOOL,
+            to_wide(if en {
+                "Cross-format Document Diff... (Ctrl+D)"
+            } else {
+                "跨格式文档对比... (Ctrl+D)"
+            })
+            .as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
             ID_BTN_EXPORT_CSV,
             to_wide(if en {
                 "Export results to CSV"
@@ -8943,16 +9018,160 @@ mod win_gui {
             .spawn();
     }
 
-    unsafe fn show_list_context_menu(hwnd: HWND) {
-        let (en, sel_count) = STATE.with(|c| {
+    unsafe fn open_diff_for_current_selection(hwnd: HWND) {
+        let info = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            let idxs = selected_hit_indices(st.hwnd_list);
+            let dark = st.dark_mode;
+            let en = st.lang.is_en();
+            let dpi = st.dpi;
+            if idxs.len() >= 2 {
+                let p1 = st.hits.get(idxs[0]).map(|h| PathBuf::from(&h.path));
+                let p2 = st.hits.get(idxs[1]).map(|h| PathBuf::from(&h.path));
+                return Some((p1, p2, dark, en, dpi));
+            }
+            let primary = idxs
+                .first()
+                .copied()
+                .or(st.selected_hit_idx)
+                .and_then(|i| st.hits.get(i))
+                .map(|h| PathBuf::from(&h.path));
+            let suggested = primary.as_ref().and_then(|p| {
+                let candidates: Vec<PathBuf> =
+                    st.hits.iter().map(|h| PathBuf::from(&h.path)).collect();
+                wispseek::diff::suggest_counterpart_version(p, &candidates)
+            });
+            Some((primary, suggested, dark, en, dpi))
+        });
+        if let Some((left, right, dark, en, dpi)) = info {
+            crate::diff_ui::open_diff_window(hwnd, left, right, dark, en, dpi);
+        }
+    }
+
+    unsafe fn open_diff_with_suggested(hwnd: HWND) {
+        let info = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            let idxs = selected_hit_indices(st.hwnd_list);
+            let left = idxs
+                .first()
+                .copied()
+                .or(st.selected_hit_idx)
+                .and_then(|i| st.hits.get(i))
+                .map(|h| PathBuf::from(&h.path));
+            let right = st.ctx_diff_suggested_path.clone();
+            Some((left, right, st.dark_mode, st.lang.is_en(), st.dpi))
+        });
+        if let Some((left, right, dark, en, dpi)) = info {
+            crate::diff_ui::open_diff_window(hwnd, left, right, dark, en, dpi);
+        }
+    }
+
+    unsafe fn open_diff_pick_second(hwnd: HWND) {
+        let info = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            let idxs = selected_hit_indices(st.hwnd_list);
+            let left = idxs
+                .first()
+                .copied()
+                .or(st.selected_hit_idx)
+                .and_then(|i| st.hits.get(i))
+                .map(|h| PathBuf::from(&h.path));
+            Some((left, st.dark_mode, st.lang.is_en(), st.dpi))
+        });
+        let Some((left, dark, en, dpi)) = info else {
+            return;
+        };
+        let picked = crate::diff_ui::pick_diff_file_dialog(hwnd, en);
+        if picked.is_some() {
+            crate::diff_ui::open_diff_window(hwnd, left, picked, dark, en, dpi);
+        }
+    }
+
+    unsafe fn open_diff_empty_workbench(hwnd: HWND) {
+        let info = STATE.with(|c| {
             c.borrow()
                 .as_ref()
-                .map(|st| (st.lang.is_en(), selected_hit_indices(st.hwnd_list).len()))
-                .unwrap_or((false, 0))
+                .map(|st| (st.dark_mode, st.lang.is_en(), st.dpi))
+        });
+        if let Some((dark, en, dpi)) = info {
+            crate::diff_ui::open_diff_window(hwnd, None, None, dark, en, dpi);
+        }
+    }
+
+    unsafe fn show_list_context_menu(hwnd: HWND) {
+        let (en, sel_count, suggested_name) = STATE.with(|c| {
+            let mut b = c.borrow_mut();
+            let Some(st) = b.as_mut() else {
+                return (false, 0, None);
+            };
+            let idxs = selected_hit_indices(st.hwnd_list);
+            st.ctx_diff_suggested_path = None;
+            let sug_name = if idxs.len() == 1 {
+                st.hits.get(idxs[0]).and_then(|hit| {
+                    let candidates: Vec<PathBuf> =
+                        st.hits.iter().map(|h| PathBuf::from(&h.path)).collect();
+                    let found = wispseek::diff::suggest_counterpart_version(
+                        Path::new(&hit.path),
+                        &candidates,
+                    )?;
+                    let fname = found
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string());
+                    st.ctx_diff_suggested_path = Some(found);
+                    fname
+                })
+            } else {
+                None
+            };
+            (st.lang.is_en(), idxs.len(), sug_name)
         });
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
+        }
+        if sel_count == 2 {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_CTX_DIFF_SELECTED,
+                to_wide(if en {
+                    "Compare selected 2 documents (Cross-format Diff)"
+                } else {
+                    "一键对比选中的 2 份文档（跨格式差异）"
+                })
+                .as_ptr(),
+            );
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        } else if sel_count == 1 {
+            if let Some(ref sug) = suggested_name {
+                let lbl = if en {
+                    format!("Diff with likely version: \"{sug}\"")
+                } else {
+                    format!("一键对比疑似版本：「{sug}」")
+                };
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_CTX_DIFF_SUGGESTED,
+                    to_wide(&lbl).as_ptr(),
+                );
+            }
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_CTX_DIFF_PICK,
+                to_wide(if en {
+                    "Compare with another document..."
+                } else {
+                    "选择另一份文档对比差异..."
+                })
+                .as_ptr(),
+            );
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
         AppendMenuW(
             menu,
@@ -11582,6 +11801,10 @@ mod win_gui {
                     ID_BTN_LAYOUT => toggle_split_layout(hwnd),
                     ID_BTN_MORE => show_more_menu(hwnd),
                     ID_BTN_OPEN_FILE => open_selected_hit(false),
+                    ID_BTN_DOC_DIFF | ID_CTX_DIFF_SELECTED => open_diff_for_current_selection(hwnd),
+                    ID_BTN_DOC_DIFF_TOOL => open_diff_empty_workbench(hwnd),
+                    ID_CTX_DIFF_SUGGESTED => open_diff_with_suggested(hwnd),
+                    ID_CTX_DIFF_PICK => open_diff_pick_second(hwnd),
                     ID_BTN_MODE_FULL => switch_preview_mode(PreviewMode::FullText),
                     ID_BTN_MODE_MATCHES => switch_preview_mode(PreviewMode::MatchesSummary),
                     ID_BTN_MODE_VISUAL => switch_preview_mode(PreviewMode::VisualPage),
