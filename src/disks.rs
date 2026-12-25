@@ -152,6 +152,47 @@ pub fn list_local_drives() -> Vec<LocalDrive> {
     out
 }
 
+/// Returns the recommended 10-second onboarding folders (`Desktop`, `Documents`, `Downloads`)
+/// that currently exist on disk under the user's profile (handling Windows 11 OneDrive
+/// redirected Desktop/Documents folders transparently).
+pub fn quick_start_user_folders() -> Vec<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let Some(base) = profile else {
+        return Vec::new();
+    };
+    quick_start_folders_from_profile(&base)
+}
+
+/// Testable helper that resolves `Desktop`, `Documents`, and `Downloads` from `profile_root`.
+pub fn quick_start_folders_from_profile(profile_root: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut push_if_dir = |p: PathBuf| {
+        if p.is_dir() {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(p);
+            }
+        }
+    };
+
+    for sub in ["Desktop", "Documents", "Downloads"] {
+        let direct = profile_root.join(sub);
+        if direct.is_dir() {
+            push_if_dir(direct);
+        } else {
+            let onedrive = profile_root.join("OneDrive").join(sub);
+            if onedrive.is_dir() {
+                push_if_dir(onedrive);
+            }
+        }
+    }
+    out
+}
+
 /// Non-Windows fallback returning an empty drive list.
 #[cfg(not(windows))]
 pub fn list_local_drives() -> Vec<LocalDrive> {
@@ -271,6 +312,22 @@ mod tests {
         let cfg = ScanConfig::default();
         let t = expand_safe_watch_targets(Path::new("Z:\\Data"), &cfg);
         assert_eq!(t, vec![(PathBuf::from("Z:\\Data"), true)]);
+    }
+
+    #[test]
+    fn quick_start_discovers_direct_and_onedrive_user_folders() {
+        let tmp = std::env::temp_dir().join(format!("wispseek_qs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Desktop")).unwrap();
+        fs::create_dir_all(tmp.join("OneDrive").join("Documents")).unwrap();
+        fs::create_dir_all(tmp.join("Downloads")).unwrap();
+
+        let folders = quick_start_folders_from_profile(&tmp);
+        assert_eq!(folders.len(), 3);
+        assert!(folders.contains(&tmp.join("Desktop")));
+        assert!(folders.contains(&tmp.join("OneDrive").join("Documents")));
+        assert!(folders.contains(&tmp.join("Downloads")));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(windows)]

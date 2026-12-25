@@ -10,9 +10,13 @@
 #[cfg(windows)]
 mod drag;
 #[cfg(windows)]
+mod facets;
+#[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
 mod launcher;
+#[cfg(windows)]
+mod preview_find;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]
@@ -338,6 +342,12 @@ mod win_gui {
     const ID_BTN_PAGE_PREV: usize = 139;
     const ID_BTN_PAGE_NEXT: usize = 140;
     const ID_BTN_CHECK_UPDATE: usize = 141;
+    const ID_BTN_EMPTY_QUICK_START: usize = 142;
+    const ID_BTN_PREVIEW_FIND_TOGGLE: usize = 143;
+    const ID_PREVIEW_FIND_EDIT: usize = 144;
+    const ID_BTN_PFIND_PREV: usize = 145;
+    const ID_BTN_PFIND_NEXT: usize = 146;
+    const ID_BTN_PFIND_CLOSE: usize = 147;
 
     // Popup menu command IDs
     const ID_DATE_MENU_BASE: usize = 160;
@@ -570,6 +580,15 @@ mod win_gui {
         update_check_slot: UpdateCheckSlot,
         update_checking: bool,
         rc_update_pill: Cell<RECT>,
+        // Smart Result Facets & Preview In-Document Find Bar
+        facet_ext: Option<String>,
+        facet_dir: Option<String>,
+        facet_chips: RefCell<Vec<crate::facets::FacetChip>>,
+        hovered_facet_idx: Option<usize>,
+        rc_facet_bar: RECT,
+        preview_find_open: bool,
+        preview_find_query: String,
+        preview_find_layout: crate::preview_find::PreviewFindLayout,
         search_focused: bool,
         hovered_ctrl: HWND,
         hovered_row: i32,
@@ -611,11 +630,17 @@ mod win_gui {
         hwnd_btn_layout: HWND,
         hwnd_list: HWND,
         hwnd_header: HWND,
+        hwnd_btn_empty_quick: HWND,
         hwnd_btn_empty_add: HWND,
         hwnd_btn_open_file: HWND,
         hwnd_btn_mode_full: HWND,
         hwnd_btn_mode_matches: HWND,
         hwnd_btn_mode_visual: HWND,
+        hwnd_btn_pfind_toggle: HWND,
+        hwnd_pfind_edit: HWND,
+        hwnd_btn_pfind_prev: HWND,
+        hwnd_btn_pfind_next: HWND,
+        hwnd_btn_pfind_close: HWND,
         hwnd_btn_page_prev: HWND,
         hwnd_btn_page_next: HWND,
         hwnd_btn_matches: HWND,
@@ -1265,18 +1290,111 @@ mod win_gui {
             insert_column(hwnd_list, 4, "所在路径", dip(260, dpi), LVCFMT_LEFT);
             let hwnd_header = SendMessageW(hwnd_list, LVM_GETHEADER_VAL, 0, 0) as HWND;
 
-            // Empty-state primary CTA (only visible when 0 folders are configured)
-            let hwnd_btn_empty_add = CreateWindowExW(
+            // Empty-state onboarding CTAs (only visible when 0 folders are configured)
+            let hwnd_btn_empty_quick = CreateWindowExW(
                 0,
                 btn_cls.as_ptr(),
-                to_wide("添加索引目录").as_ptr(),
+                to_wide("极速开始（桌面 + 文档 + 下载）").as_ptr(),
                 WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
                 0,
                 0,
-                136,
+                228,
+                36,
+                hwnd,
+                ID_BTN_EMPTY_QUICK_START as _,
+                hinstance,
+                null(),
+            );
+            let hwnd_btn_empty_add = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("自选目录 / 全盘...").as_ptr(),
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                146,
                 36,
                 hwnd,
                 ID_BTN_EMPTY_ADD_ROOT as _,
+                hinstance,
+                null(),
+            );
+
+            // Preview In-Document Find Bar controls (toggled via Ctrl+F in preview / Ctrl+Shift+F / Find button)
+            let hwnd_btn_pfind_toggle = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("页内查找").as_ptr(),
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                66,
+                26,
+                hwnd,
+                ID_BTN_PREVIEW_FIND_TOGGLE as _,
+                hinstance,
+                null(),
+            );
+            let hwnd_pfind_edit = CreateWindowExW(
+                0,
+                edit_cls.as_ptr(),
+                to_wide("").as_ptr(),
+                WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                220,
+                20,
+                hwnd,
+                ID_PREVIEW_FIND_EDIT as _,
+                hinstance,
+                null(),
+            );
+            let pfind_cue = to_wide("在当前文档内查找... (Enter 下一处 · Esc 关闭)");
+            SendMessageW(
+                hwnd_pfind_edit,
+                EM_SETCUEBANNER_VAL,
+                1,
+                pfind_cue.as_ptr() as isize,
+            );
+            let hwnd_btn_pfind_prev = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("").as_ptr(),
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                24,
+                24,
+                hwnd,
+                ID_BTN_PFIND_PREV as _,
+                hinstance,
+                null(),
+            );
+            let hwnd_btn_pfind_next = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("").as_ptr(),
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                24,
+                24,
+                hwnd,
+                ID_BTN_PFIND_NEXT as _,
+                hinstance,
+                null(),
+            );
+            let hwnd_btn_pfind_close = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("").as_ptr(),
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                24,
+                24,
+                hwnd,
+                ID_BTN_PFIND_CLOSE as _,
                 hinstance,
                 null(),
             );
@@ -1523,6 +1641,8 @@ mod win_gui {
                 hwnd_btn_mode_full,
                 hwnd_btn_mode_matches,
                 hwnd_btn_mode_visual,
+                hwnd_btn_pfind_toggle,
+                hwnd_pfind_edit,
                 hwnd_btn_page_prev,
                 hwnd_btn_page_next,
                 hwnd_btn_matches,
@@ -1564,11 +1684,16 @@ mod win_gui {
                 hwnd_btn_date,
                 hwnd_btn_sort,
                 hwnd_btn_layout,
+                hwnd_btn_empty_quick,
                 hwnd_btn_empty_add,
                 hwnd_btn_open_file,
                 hwnd_btn_mode_full,
                 hwnd_btn_mode_matches,
                 hwnd_btn_mode_visual,
+                hwnd_btn_pfind_toggle,
+                hwnd_btn_pfind_prev,
+                hwnd_btn_pfind_next,
+                hwnd_btn_pfind_close,
                 hwnd_btn_page_prev,
                 hwnd_btn_page_next,
                 hwnd_btn_matches,
@@ -1649,6 +1774,14 @@ mod win_gui {
                     update_check_slot: Arc::new(Mutex::new(None)),
                     update_checking: false,
                     rc_update_pill: Cell::new(zeroed()),
+                    facet_ext: None,
+                    facet_dir: None,
+                    facet_chips: RefCell::new(Vec::new()),
+                    hovered_facet_idx: None,
+                    rc_facet_bar: zeroed(),
+                    preview_find_open: false,
+                    preview_find_query: String::new(),
+                    preview_find_layout: crate::preview_find::PreviewFindLayout::default(),
                     search_focused: true,
                     hovered_ctrl: null_mut(),
                     hovered_row: -1,
@@ -1686,11 +1819,17 @@ mod win_gui {
                     hwnd_btn_layout,
                     hwnd_list,
                     hwnd_header,
+                    hwnd_btn_empty_quick,
                     hwnd_btn_empty_add,
                     hwnd_btn_open_file,
                     hwnd_btn_mode_full,
                     hwnd_btn_mode_matches,
                     hwnd_btn_mode_visual,
+                    hwnd_btn_pfind_toggle,
+                    hwnd_pfind_edit,
+                    hwnd_btn_pfind_prev,
+                    hwnd_btn_pfind_next,
+                    hwnd_btn_pfind_close,
                     hwnd_btn_page_prev,
                     hwnd_btn_page_next,
                     hwnd_btn_matches,
@@ -3030,6 +3169,7 @@ mod win_gui {
                     st.sort_idx,
                     st.preview_mode,
                     st.current_has_visual,
+                    st.preview_find_open,
                     st.search_focused,
                     st.dpi,
                     hovered,
@@ -3050,6 +3190,7 @@ mod win_gui {
             sort_idx,
             preview_mode,
             has_visual,
+            pfind_open,
             search_focused,
             dpi,
             hovered,
@@ -3230,7 +3371,48 @@ mod win_gui {
             return;
         }
 
-        // 3. Unified Pure-Paper Reader Actions (Open File / Reveal / Copy / Match Nav / Page Nav)
+        // 3. Unified Pure-Paper Reader Actions (Open File / Reveal / Copy / Match Nav / Page Nav / In-Doc Find)
+        let is_pfind_icon = matches!(
+            id,
+            ID_BTN_PFIND_PREV | ID_BTN_PFIND_NEXT | ID_BTN_PFIND_CLOSE
+        );
+        if is_pfind_icon {
+            fill_solid(hdc, &rc, pal.surface);
+            if !disabled && (hovered || pressed) {
+                let fill = if pressed {
+                    pal.surface_active
+                } else {
+                    pal.pill_bg
+                };
+                if let Some(gp) = gdip_ptr {
+                    (*gp).round_rect(hdc, &rc, dip(6, dpi) as f32, Some(fill), None);
+                } else {
+                    fill_solid(hdc, &rc, fill);
+                }
+            }
+            let cx = ((rc.left + rc.right) as f32) * 0.5;
+            let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+            let ink = if disabled {
+                pal.ink_disabled
+            } else if hovered {
+                pal.ink_primary
+            } else {
+                pal.ink_secondary
+            };
+            if let Some(gp) = gdip_ptr {
+                match id {
+                    ID_BTN_PFIND_PREV => {
+                        (*gp).draw_chevron(hdc, cx, cy, dip(7, dpi) as f32, 3, ink)
+                    }
+                    ID_BTN_PFIND_NEXT => {
+                        (*gp).draw_chevron(hdc, cx, cy, dip(7, dpi) as f32, 2, ink)
+                    }
+                    _ => (*gp).draw_close_icon(hdc, cx, cy, dip(4, dpi) as f32, ink),
+                }
+            }
+            return;
+        }
+
         let is_dossier_action = matches!(id, ID_BTN_OPEN_FILE | ID_BTN_OPEN_DIR | ID_BTN_COPY_ALL);
         let is_ghost = is_dossier_action
             || matches!(
@@ -3240,10 +3422,15 @@ mod win_gui {
                     | ID_BTN_NEXT_MATCH
                     | ID_BTN_PAGE_PREV
                     | ID_BTN_PAGE_NEXT
+                    | ID_BTN_PREVIEW_FIND_TOGGLE
             );
         if is_ghost {
             fill_solid(hdc, &rc, pal.surface);
-            if (id == ID_BTN_OPEN_FILE || id == ID_BTN_MATCH_LIST) && !disabled {
+            if (id == ID_BTN_OPEN_FILE
+                || id == ID_BTN_MATCH_LIST
+                || (id == ID_BTN_PREVIEW_FIND_TOGGLE && pfind_open))
+                && !disabled
+            {
                 let fill = if pressed || hovered {
                     pal.row_selected_bg
                 } else {
@@ -3254,7 +3441,7 @@ mod win_gui {
                 } else {
                     fill_solid(hdc, &rc, fill);
                 }
-            } else if is_dossier_action && !disabled {
+            } else if (is_dossier_action || id == ID_BTN_PREVIEW_FIND_TOGGLE) && !disabled {
                 let fill = if pressed {
                     pal.surface_active
                 } else if hovered {
@@ -3281,7 +3468,10 @@ mod win_gui {
             }
             let ink = if disabled {
                 pal.ink_disabled
-            } else if id == ID_BTN_MATCH_LIST || id == ID_BTN_OPEN_FILE {
+            } else if id == ID_BTN_MATCH_LIST
+                || id == ID_BTN_OPEN_FILE
+                || (id == ID_BTN_PREVIEW_FIND_TOGGLE && pfind_open)
+            {
                 pal.accent_text
             } else if hovered {
                 pal.ink_primary
@@ -3468,7 +3658,7 @@ mod win_gui {
         }
 
         // 5. Primary / Secondary / Danger / Overflow Buttons (Main Command Band, Empty State, Settings)
-        let parent_bg = if id == ID_BTN_EMPTY_ADD_ROOT {
+        let parent_bg = if matches!(id, ID_BTN_EMPTY_ADD_ROOT | ID_BTN_EMPTY_QUICK_START) {
             pal.surface
         } else {
             pal.chrome_bg
@@ -3477,11 +3667,11 @@ mod win_gui {
 
         let is_primary = matches!(
             id,
-            ID_BTN_RESCAN | ID_BTN_EMPTY_ADD_ROOT | ID_SET_BTN_SAVE | ID_SET_BTN_ALL_DRIVES
+            ID_BTN_RESCAN | ID_BTN_EMPTY_QUICK_START | ID_SET_BTN_SAVE | ID_SET_BTN_ALL_DRIVES
         );
         let is_danger_outline = id == ID_SET_BTN_RESET;
         let is_more = id == ID_BTN_MORE;
-        let is_toolbar_quiet = matches!(id, ID_BTN_SETTINGS | ID_BTN_MORE);
+        let is_toolbar_quiet = matches!(id, ID_BTN_SETTINGS | ID_BTN_MORE | ID_BTN_EMPTY_ADD_ROOT);
 
         let (fill, stroke, ink) = if id == ID_BTN_RESCAN && scanning {
             let f = if pressed || hovered {
@@ -3741,6 +3931,8 @@ mod win_gui {
                 st.rc_dossier_header = zeroed();
                 st.rc_inspector_bar = zeroed();
                 st.rc_mode_track = zeroed();
+                st.rc_facet_bar = zeroed();
+                st.preview_find_layout = crate::preview_find::PreviewFindLayout::default();
                 st.rc_preview_area = zeroed();
                 st.rc_thumb_area = zeroed();
                 st.splitter_x = -100;
@@ -3756,6 +3948,11 @@ mod win_gui {
                     st.hwnd_btn_mode_full,
                     st.hwnd_btn_mode_matches,
                     st.hwnd_btn_mode_visual,
+                    st.hwnd_btn_pfind_toggle,
+                    st.hwnd_pfind_edit,
+                    st.hwnd_btn_pfind_prev,
+                    st.hwnd_btn_pfind_next,
+                    st.hwnd_btn_pfind_close,
                     st.hwnd_btn_matches,
                     st.hwnd_btn_prev,
                     st.hwnd_btn_next,
@@ -3768,13 +3965,18 @@ mod win_gui {
                 let show_add =
                     st.roots_count == 0 && get_window_text(st.hwnd_search).trim().is_empty();
                 if show_add {
-                    let bw = dip(144, d);
+                    let bw_q = dip(if st.lang.is_en() { 284 } else { 264 }, d);
+                    let bw_c = dip(if st.lang.is_en() { 168 } else { 154 }, d);
+                    let bgap = dip(10, d);
                     let bh = dip(36, d);
-                    let bx = (w - bw) / 2;
+                    let bx = (w - (bw_q + bgap + bw_c)) / 2;
                     let by = workspace_top + workspace_h / 2 + dip(44, d);
-                    moves.push((st.hwnd_btn_empty_add, bx, by, bw, bh));
+                    moves.push((st.hwnd_btn_empty_quick, bx, by, bw_q, bh));
+                    moves.push((st.hwnd_btn_empty_add, bx + bw_q + bgap, by, bw_c, bh));
+                    shows.push((st.hwnd_btn_empty_quick, SW_SHOW));
                     shows.push((st.hwnd_btn_empty_add, SW_SHOW));
                 } else {
+                    shows.push((st.hwnd_btn_empty_quick, SW_HIDE));
                     shows.push((st.hwnd_btn_empty_add, SW_HIDE));
                 }
                 (None, 0, 0, workspace_top)
@@ -3790,8 +3992,28 @@ mod win_gui {
                     right: left_w,
                     bottom: st.footer_y,
                 };
+                shows.push((st.hwnd_btn_empty_quick, SW_HIDE));
                 shows.push((st.hwnd_btn_empty_add, SW_HIDE));
-                moves.push((st.hwnd_list, 0, workspace_top, left_w, workspace_h));
+
+                let has_facets = !st.facet_chips.borrow().is_empty();
+                let facet_h = if has_facets { dip(32, d) } else { 0 };
+                if has_facets {
+                    st.rc_facet_bar = RECT {
+                        left: 0,
+                        top: workspace_top,
+                        right: left_w,
+                        bottom: workspace_top + facet_h,
+                    };
+                } else {
+                    st.rc_facet_bar = zeroed();
+                }
+                moves.push((
+                    st.hwnd_list,
+                    0,
+                    workspace_top + facet_h,
+                    left_w,
+                    (workspace_h - facet_h).max(80),
+                ));
                 shows.push((st.hwnd_list, SW_SHOW));
 
                 let col0 = (left_w - dip(18, d)).max(dip(220, d));
@@ -3807,12 +4029,14 @@ mod win_gui {
                 let list_h = ((body_h * st.splitter_pct.clamp(22, 74)) / 100).max(96);
                 st.splitter_x = -100;
                 st.splitter_y = workspace_top + list_h;
+                st.rc_facet_bar = zeroed();
                 st.rc_list_area = RECT {
                     left: 0,
                     top: workspace_top,
                     right: w,
                     bottom: st.splitter_y,
                 };
+                shows.push((st.hwnd_btn_empty_quick, SW_HIDE));
                 shows.push((st.hwnd_btn_empty_add, SW_HIDE));
                 moves.push((st.hwnd_list, 0, workspace_top, w, list_h));
                 shows.push((st.hwnd_list, SW_SHOW));
@@ -3914,14 +4138,32 @@ mod win_gui {
                 let is_visual = st.preview_mode == PreviewMode::VisualPage && st.current_has_visual;
                 let w_nav = dip(68, d);
                 let w_ml = dip(68, d);
+                let w_pfind_btn = dip(if st.lang.is_en() { 52 } else { 64 }, d);
                 let nx_next = preview_right - rpad - w_nav;
                 let nx_prev = nx_next - dip(4, d) - w_nav;
                 let nx_ml = nx_prev - dip(6, d) - w_ml;
+                let show_match_nav = !is_visual && !st.match_entries.is_empty();
+                let nx_pfind = if show_match_nav {
+                    nx_ml - dip(6, d) - w_pfind_btn
+                } else {
+                    nx_prev - dip(6, d) - w_pfind_btn
+                };
 
+                moves.push((
+                    st.hwnd_btn_pfind_toggle,
+                    nx_pfind,
+                    nav_y,
+                    w_pfind_btn,
+                    nav_h,
+                ));
                 moves.push((st.hwnd_btn_matches, nx_ml, nav_y, w_ml, nav_h));
                 moves.push((st.hwnd_btn_prev, nx_prev, nav_y, w_nav, nav_h));
                 moves.push((st.hwnd_btn_next, nx_next, nav_y, w_nav, nav_h));
-                let show_match_nav = !is_visual && !st.match_entries.is_empty();
+                let show_pfind_toggle = !is_visual && nx_pfind > st.rc_mode_track.right + dip(8, d);
+                shows.push((
+                    st.hwnd_btn_pfind_toggle,
+                    if show_pfind_toggle { SW_SHOW } else { SW_HIDE },
+                ));
                 shows.push((
                     st.hwnd_btn_matches,
                     if show_match_nav { SW_SHOW } else { SW_HIDE },
@@ -3943,8 +4185,71 @@ mod win_gui {
                     if show_page_nav { SW_SHOW } else { SW_HIDE },
                 ));
 
+                // Optional Preview In-Document Find Bar directly below Reading Mode Bar
+                let pfind_h = if st.preview_find_open && !is_visual {
+                    dip(36, d)
+                } else {
+                    0
+                };
+                if pfind_h > 0 {
+                    let fl = crate::preview_find::compute_find_bar_layout(
+                        preview_left,
+                        mode_bot,
+                        preview_right,
+                        pfind_h,
+                        d,
+                    );
+                    st.preview_find_layout = fl;
+                    moves.push((
+                        st.hwnd_pfind_edit,
+                        fl.edit_rc.left,
+                        fl.edit_rc.top,
+                        fl.edit_rc.right - fl.edit_rc.left,
+                        fl.edit_rc.bottom - fl.edit_rc.top,
+                    ));
+                    moves.push((
+                        st.hwnd_btn_pfind_prev,
+                        fl.prev_rc.left,
+                        fl.prev_rc.top,
+                        fl.prev_rc.right - fl.prev_rc.left,
+                        fl.prev_rc.bottom - fl.prev_rc.top,
+                    ));
+                    moves.push((
+                        st.hwnd_btn_pfind_next,
+                        fl.next_rc.left,
+                        fl.next_rc.top,
+                        fl.next_rc.right - fl.next_rc.left,
+                        fl.next_rc.bottom - fl.next_rc.top,
+                    ));
+                    moves.push((
+                        st.hwnd_btn_pfind_close,
+                        fl.close_rc.left,
+                        fl.close_rc.top,
+                        fl.close_rc.right - fl.close_rc.left,
+                        fl.close_rc.bottom - fl.close_rc.top,
+                    ));
+                    for hc in [
+                        st.hwnd_pfind_edit,
+                        st.hwnd_btn_pfind_prev,
+                        st.hwnd_btn_pfind_next,
+                        st.hwnd_btn_pfind_close,
+                    ] {
+                        shows.push((hc, SW_SHOW));
+                    }
+                } else {
+                    st.preview_find_layout = crate::preview_find::PreviewFindLayout::default();
+                    for hc in [
+                        st.hwnd_pfind_edit,
+                        st.hwnd_btn_pfind_prev,
+                        st.hwnd_btn_pfind_next,
+                        st.hwnd_btn_pfind_close,
+                    ] {
+                        shows.push((hc, SW_HIDE));
+                    }
+                }
+
                 // Full-height Reading Sheet OR Full-Pane Visual Page Preview
-                let prev_top = mode_bot;
+                let prev_top = mode_bot + pfind_h;
                 let prev_w = (preview_right - preview_left).max(120);
                 let prev_h = (st.footer_y - prev_top).max(60);
                 st.rc_preview_area = RECT {
@@ -4268,6 +4573,21 @@ mod win_gui {
                 SelectObject(hdc, old_f);
             }
 
+            // 4b. Smart Result Facet Strip (Top Extensions & Folders in Sidebar)
+            if !st.hits.is_empty() && st.rc_facet_bar.bottom > st.rc_facet_bar.top {
+                crate::facets::layout_and_paint_facets(
+                    hdc,
+                    gdip,
+                    &st.rc_facet_bar,
+                    &mut st.facet_chips.borrow_mut(),
+                    st.hovered_facet_idx,
+                    st.font_small,
+                    st.font_small_bold,
+                    pal,
+                    d,
+                );
+            }
+
             // 5. macOS Thin 1px Split View Divider (brightens cleanly on hover/drag)
             let grip_clr = if st.dragging_splitter || st.splitter_hovered {
                 pal.accent
@@ -4475,6 +4795,24 @@ mod win_gui {
                         (wpg.len() - 1) as i32,
                         &mut pgrc,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+
+                // 6b. Preview In-Document Find Bar (when open in text modes)
+                if st.preview_find_open
+                    && st.preview_find_layout.bar_rc.bottom > st.preview_find_layout.bar_rc.top
+                {
+                    crate::preview_find::paint_find_bar(
+                        hdc,
+                        gdip,
+                        &st.preview_find_layout,
+                        !st.preview_find_query.trim().is_empty(),
+                        st.current_match_idx,
+                        st.match_entries.len(),
+                        st.font_small,
+                        pal,
+                        d,
+                        st.lang.is_en(),
                     );
                 }
 
@@ -5078,11 +5416,14 @@ mod win_gui {
                 st.hwnd_btn_date,
                 st.hwnd_btn_sort,
                 st.hwnd_btn_layout,
+                st.hwnd_btn_empty_quick,
                 st.hwnd_btn_empty_add,
                 st.hwnd_btn_open_file,
                 st.hwnd_btn_mode_full,
                 st.hwnd_btn_mode_matches,
                 st.hwnd_btn_mode_visual,
+                st.hwnd_btn_pfind_toggle,
+                st.hwnd_pfind_edit,
                 st.hwnd_btn_page_prev,
                 st.hwnd_btn_page_next,
                 st.hwnd_btn_prev,
@@ -5106,11 +5447,14 @@ mod win_gui {
             h_date,
             h_sort,
             h_layout,
+            h_empty_quick,
             h_empty_add,
             h_open_file,
             h_mode_full,
             h_mode_matches,
             h_mode_visual,
+            h_pfind_toggle,
+            h_pfind_edit,
             h_page_prev,
             h_page_next,
             h_prev,
@@ -5135,12 +5479,32 @@ mod win_gui {
         );
         set_window_text(h_settings, if en { "Folders" } else { "索引目录" });
         set_window_text(
+            h_empty_quick,
+            if en {
+                "Quick Start (Desktop, Docs & Downloads)"
+            } else {
+                "极速开始（桌面 + 文档 + 下载）"
+            },
+        );
+        set_window_text(
             h_empty_add,
             if en {
-                "Add Folders"
+                "Custom / Full disk..."
             } else {
-                "添加索引目录"
+                "自选目录 / 全盘..."
             },
+        );
+        set_window_text(h_pfind_toggle, if en { "Find" } else { "页内查找" });
+        let pfind_cue = to_wide(if en {
+            "Find in document... (Enter next · Esc close)"
+        } else {
+            "在当前文档内查找... (Enter 下一处 · Esc 关闭)"
+        });
+        SendMessageW(
+            h_pfind_edit,
+            EM_SETCUEBANNER_VAL,
+            1,
+            pfind_cue.as_ptr() as isize,
         );
 
         for (i, t) in tab_labels(en).iter().enumerate() {
@@ -5444,6 +5808,16 @@ mod win_gui {
         }
         let vk = msg.wParam as u16;
         if vk == VK_ESCAPE {
+            let close_pfind = STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|st| st.preview_find_open)
+                    .unwrap_or(false)
+            });
+            if close_pfind {
+                close_preview_find_bar();
+                return true;
+            }
             let main_hwnd = STATE.with(|c| {
                 let b = c.borrow();
                 let st = b.as_ref()?;
@@ -5459,12 +5833,31 @@ mod win_gui {
             }
         }
         if vk == b'F' as u16 && (GetKeyState(VK_CONTROL as i32) & (0x8000u16 as i16)) != 0 {
-            STATE.with(|c| {
-                if let Some(st) = c.borrow().as_ref() {
-                    SetFocus(st.hwnd_search);
-                    SendMessageW(st.hwnd_search, EM_SETSEL, 0, -1);
-                }
-            });
+            let shift = (GetKeyState(VK_SHIFT as i32) & (0x8000u16 as i16)) != 0;
+            let open_in_doc = STATE
+                .with(|c| {
+                    let b = c.borrow();
+                    let st = b.as_ref()?;
+                    let can_pfind = st.current_hit.is_some()
+                        && !(st.preview_mode == PreviewMode::VisualPage && st.current_has_visual);
+                    Some(
+                        can_pfind
+                            && (shift
+                                || msg.hwnd == st.hwnd_preview
+                                || msg.hwnd == st.hwnd_pfind_edit),
+                    )
+                })
+                .unwrap_or(false);
+            if open_in_doc {
+                open_preview_find_bar();
+            } else {
+                STATE.with(|c| {
+                    if let Some(st) = c.borrow().as_ref() {
+                        SetFocus(st.hwnd_search);
+                        SendMessageW(st.hwnd_search, EM_SETSEL, 0, -1);
+                    }
+                });
+            }
             return true;
         }
         if vk == VK_F3 {
@@ -5491,18 +5884,105 @@ mod win_gui {
             }
         }
         if vk == VK_RETURN {
-            let is_list = STATE.with(|c| {
+            let (is_list, is_pfind) = STATE.with(|c| {
                 c.borrow()
                     .as_ref()
-                    .map(|st| msg.hwnd == st.hwnd_list)
-                    .unwrap_or(false)
+                    .map(|st| (msg.hwnd == st.hwnd_list, msg.hwnd == st.hwnd_pfind_edit))
+                    .unwrap_or((false, false))
             });
+            if is_pfind {
+                let shift = (GetKeyState(VK_SHIFT as i32) & (0x8000u16 as i16)) != 0;
+                jump_preview_match(!shift);
+                return true;
+            }
             if is_list {
                 open_selected_hit(false);
                 return true;
             }
         }
         false
+    }
+
+    unsafe fn trigger_quick_start_onboarding(hwnd: HWND) {
+        let folders = wispseek::disks::quick_start_user_folders();
+        if folders.is_empty() {
+            open_settings_window(hwnd);
+            return;
+        }
+        let (added, en) = STATE.with(|c| {
+            let b = c.borrow();
+            let Some(st) = b.as_ref() else {
+                return (0usize, false);
+            };
+            let mut count = 0usize;
+            if let Ok(mut g) = st.store.lock() {
+                for dir in &folders {
+                    if g.add_root(dir).is_ok() {
+                        count += 1;
+                    }
+                }
+            }
+            (count, st.lang.is_en())
+        });
+        if added > 0 {
+            refresh_index_counts();
+            layout_controls(hwnd);
+            set_status_override(Some(if en {
+                format!("Quick Start added {added} user folders — indexing now...")
+            } else {
+                format!("已极速添加 {added} 个常用目录（桌面/文档/下载），正在后台建立索引...")
+            }));
+            trigger_background_scan();
+            STATE.with(|c| {
+                if let Some(st) = c.borrow().as_ref() {
+                    SetFocus(st.hwnd_search);
+                }
+            });
+        } else {
+            open_settings_window(hwnd);
+        }
+    }
+
+    unsafe fn open_preview_find_bar() {
+        let info = STATE.with(|c| {
+            let mut b = c.borrow_mut();
+            let st = b.as_mut()?;
+            st.current_hit.as_ref()?;
+            if st.preview_mode == PreviewMode::VisualPage && st.current_has_visual {
+                st.preview_mode = PreviewMode::FullText;
+            }
+            st.preview_find_open = true;
+            Some((st.hwnd_main, st.hwnd_pfind_edit))
+        });
+        if let Some((hm, he)) = info {
+            layout_controls(hm);
+            SetFocus(he);
+            SendMessageW(he, EM_SETSEL, 0, -1);
+            InvalidateRect(hm, null(), 0);
+        }
+    }
+
+    unsafe fn close_preview_find_bar() {
+        let info = STATE.with(|c| {
+            let mut b = c.borrow_mut();
+            let st = b.as_mut()?;
+            if !st.preview_find_open {
+                return None;
+            }
+            let had_q = !st.preview_find_query.trim().is_empty();
+            st.preview_find_open = false;
+            st.preview_find_query.clear();
+            Some((st.hwnd_main, st.hwnd_pfind_edit, st.hwnd_preview, had_q))
+        });
+        if let Some((hm, he, hp, had_q)) = info {
+            set_window_text(he, "");
+            layout_controls(hm);
+            if had_q {
+                render_current_preview_mode();
+            }
+            SetFocus(hp);
+            InvalidateRect(hm, null(), 0);
+        }
     }
 
     unsafe fn insert_column(hwnd_list: HWND, idx: i32, title: &str, width: i32, fmt: i32) {
@@ -6466,11 +6946,14 @@ mod win_gui {
                 _ => None,
             }
         };
-        let ext = if st.ext_filter.trim().is_empty() {
+        let ext = if let Some(ref fe) = st.facet_ext {
+            Some(fe.clone())
+        } else if st.ext_filter.trim().is_empty() {
             None
         } else {
             Some(st.ext_filter.trim().to_string())
         };
+        let path_contains = st.facet_dir.clone();
         let sort_by = match st.sort_idx {
             1 => SortOrder::MtimeDesc,
             2 => SortOrder::SizeDesc,
@@ -6480,6 +6963,7 @@ mod win_gui {
         SearchFilter {
             ext_group,
             ext,
+            path_contains,
             min_mtime,
             name_only: st.opt_name_only,
             regex_mode: st.opt_regex,
@@ -6508,6 +6992,10 @@ mod win_gui {
                     st.match_entries.clear();
                     st.current_match_idx = 0;
                     st.selected_hit_idx = None;
+                    st.facet_ext = None;
+                    st.facet_dir = None;
+                    st.facet_chips.borrow_mut().clear();
+                    st.hovered_facet_idx = None;
                     st.preview_req_id = st.preview_req_id.wrapping_add(1);
                     st.hovered_row = -1;
                     st.total_hits = 0;
@@ -6557,6 +7045,14 @@ mod win_gui {
                         st.hits = sr.hits;
                         st.hovered_row = -1;
                         st.selected_hit_idx = None;
+                        let chips = crate::facets::compute_facet_chips(
+                            &st.hits,
+                            st.facet_ext.as_deref(),
+                            st.facet_dir.as_deref(),
+                            st.lang.is_en(),
+                        );
+                        *st.facet_chips.borrow_mut() = chips;
+                        st.hovered_facet_idx = None;
                         let cnt = st.hits.len();
                         let now_empty = cnt == 0;
                         if should_async_vec {
@@ -6949,6 +7445,12 @@ mod win_gui {
             let b = c.borrow();
             let st = b.as_ref()?;
             let hit = st.current_hit.clone()?;
+            let (eff_terms, eff_regex) =
+                if st.preview_find_open && !st.preview_find_query.trim().is_empty() {
+                    (vec![st.preview_find_query.trim().to_string()], None)
+                } else {
+                    (st.highlight_terms.clone(), st.active_regex.clone())
+                };
             Some((
                 hit,
                 st.current_full_text.clone(),
@@ -6957,8 +7459,8 @@ mod win_gui {
                 st.preview_font_pt,
                 st.current_has_visual,
                 st.preview_mode,
-                st.highlight_terms.clone(),
-                st.active_regex.clone(),
+                eff_terms,
+                eff_regex,
                 st.hwnd_preview,
                 st.hwnd_main,
                 st.rich_edit_loaded,
@@ -7530,12 +8032,13 @@ mod win_gui {
                 st.hwnd_main,
                 st.rc_dossier_header,
                 st.rc_inspector_bar,
+                st.preview_find_layout.bar_rc,
                 entry.start,
                 entry.end,
                 st.preview_mode == PreviewMode::VisualPage && st.current_has_visual,
             ))
         });
-        if let Some((hp, hm, rc_hdr, rc_bar, s, e, is_visual)) = info {
+        if let Some((hp, hm, rc_hdr, rc_bar, rc_pfind, s, e, is_visual)) = info {
             if is_visual {
                 render_visual_for_current();
             } else {
@@ -7543,6 +8046,9 @@ mod win_gui {
                 update_action_enabled_states();
                 InvalidateRect(hm, &rc_hdr, 0);
                 InvalidateRect(hm, &rc_bar, 0);
+                if rc_pfind.bottom > rc_pfind.top {
+                    InvalidateRect(hm, &rc_pfind, 0);
+                }
             }
         }
     }
@@ -9114,9 +9620,9 @@ mod win_gui {
                 .unwrap_or((0, 0))
         });
         let s4_title = if en {
-            format!("Local Vector Search (loopback only · {vec_done}/{vec_total} embedded)")
+            format!("Advanced · Optional Local Vector Search (loopback Ollama · {vec_done}/{vec_total} embedded)")
         } else {
-            format!("本地持久向量搜索（仅限回环地址 · 已向量化 {vec_done}/{vec_total} 份）")
+            format!("高级 · 可选本地向量搜索（需本机 Ollama，普通办公可忽略 · 已向量化 {vec_done}/{vec_total} 份）")
         };
         mk_sec(&s4_title, 20, y_s4, 576);
         let rc_sem_ep = RECT {
@@ -10558,6 +11064,12 @@ mod win_gui {
                             return 3u8; // Clickable update badge -> IDC_HAND
                         }
                     }
+                    if st.rc_facet_bar.bottom > st.rc_facet_bar.top
+                        && crate::facets::hit_test_facet(&st.facet_chips.borrow(), pt.x, pt.y)
+                            .is_some()
+                    {
+                        return 3u8; // Clickable facet chip -> IDC_HAND
+                    }
                     if st.hits.is_empty() {
                         return 0u8;
                     }
@@ -10607,6 +11119,48 @@ mod win_gui {
                 });
                 if hit_update_pill {
                     trigger_update_check(true);
+                    return 0;
+                }
+                let clicked_facet = STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    if st.rc_facet_bar.bottom <= st.rc_facet_bar.top {
+                        return None;
+                    }
+                    let idx = crate::facets::hit_test_facet(&st.facet_chips.borrow(), x, y)?;
+                    let kind = st.facet_chips.borrow().get(idx)?.kind.clone();
+                    match kind {
+                        crate::facets::FacetKind::ClearAll => {
+                            st.facet_ext = None;
+                            st.facet_dir = None;
+                        }
+                        crate::facets::FacetKind::Ext(ext) => {
+                            if st
+                                .facet_ext
+                                .as_deref()
+                                .is_some_and(|e| e.eq_ignore_ascii_case(&ext))
+                            {
+                                st.facet_ext = None;
+                            } else {
+                                st.facet_ext = Some(ext);
+                            }
+                        }
+                        crate::facets::FacetKind::Dir(dir) => {
+                            if st
+                                .facet_dir
+                                .as_deref()
+                                .is_some_and(|d| d.eq_ignore_ascii_case(&dir))
+                            {
+                                st.facet_dir = None;
+                            } else {
+                                st.facet_dir = Some(dir);
+                            }
+                        }
+                    }
+                    Some(())
+                });
+                if clicked_facet.is_some() {
+                    perform_search();
                     return 0;
                 }
                 let hit_split = STATE.with(|c| {
@@ -10666,8 +11220,15 @@ mod win_gui {
                     } else {
                         st.splitter_y > 0 && (st.splitter_y - 3..=st.splitter_y + 10).contains(&y)
                     };
-                    let hc = st.splitter_hovered != over_split;
+                    let new_facet_hov = if st.rc_facet_bar.bottom > st.rc_facet_bar.top {
+                        crate::facets::hit_test_facet(&st.facet_chips.borrow(), x, y)
+                    } else {
+                        None
+                    };
+                    let hc =
+                        st.splitter_hovered != over_split || st.hovered_facet_idx != new_facet_hov;
                     st.splitter_hovered = over_split;
+                    st.hovered_facet_idx = new_facet_hov;
                     (false, hc)
                 });
                 if updated {
@@ -10951,6 +11512,35 @@ mod win_gui {
                         layout_controls(hwnd);
                         SetTimer(hwnd, TIMER_DEBOUNCE, 140, None);
                     }
+                    ID_PREVIEW_FIND_EDIT if code == EN_CHANGE as usize => {
+                        let q_in = STATE.with(|c| {
+                            let mut b = c.borrow_mut();
+                            let st = b.as_mut()?;
+                            st.preview_find_query = get_window_text(st.hwnd_pfind_edit);
+                            Some(st.preview_find_layout.bar_rc)
+                        });
+                        if let Some(rc_bar) = q_in {
+                            render_current_preview_mode();
+                            InvalidateRect(hwnd, &rc_bar, 0);
+                        }
+                    }
+                    ID_BTN_PREVIEW_FIND_TOGGLE => {
+                        let is_open = STATE.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .map(|s| s.preview_find_open)
+                                .unwrap_or(false)
+                        });
+                        if is_open {
+                            close_preview_find_bar();
+                        } else {
+                            open_preview_find_bar();
+                        }
+                    }
+                    ID_BTN_PFIND_PREV => jump_preview_match(false),
+                    ID_BTN_PFIND_NEXT => jump_preview_match(true),
+                    ID_BTN_PFIND_CLOSE => close_preview_find_bar(),
+                    ID_BTN_EMPTY_QUICK_START => trigger_quick_start_onboarding(hwnd),
                     ID_BTN_CLEAR => {
                         let hs = STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd_search));
                         if let Some(h) = hs {
