@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.3] — 2026-12-25 (Cross-Format Document Diff, 10-Second Onboarding, Facet Chips & Preview Ctrl+F)
+
+### Added
+- **Cross-Format Multi-Version Document Diff (`src/diff.rs`, `src/bin/wispseek-gui/diff_ui.rs`)**:
+  - Compare any two local documents across **different formats** (`.docx` vs `.pdf`, `.wps` vs `.docx`, `.ofd` vs `.pdf`, `.xlsx` vs `.csv`, `.md` vs `.txt`, etc.) completely offline using WispSeek's isolated extraction pipeline.
+  - **Apple HIG Native Diff Workbench**: Side-by-Side (`左右对照`) and Unified (`上下合并`) views, `仅看差异` folding of unchanged blocks, `忽略空白排版` cross-format normalization, Myers line diff + adjacent modified-line pairing with **inline character & complete-number boundary highlights** (e.g. `120` → `158`), `⇄` swap, `F7`/`Shift+F7` hunk navigation, `Ctrl+Wheel` zoom, drag-and-drop files onto Left/Right sides, real-time Light/Dark theme sync, and one-click **Copy Markdown Diff Report**.
+  - **Smart Sibling Version Discovery**: strips Chinese/English draft/final suffixes (`_初稿`, `_终稿`, `_审定版`, `_v2`, `(2)`, dates) to suggest likely counterpart versions right in the results context menu (`一键对比疑似版本：「xxx」`).
+  - **Multiple Frictionless Entrypoints**: multi-select 2 hits → right-click `一键对比选中的 2 份文档`; Preview header `对比` button; `...` menu; global `Ctrl+D`; CLI `wispseek diff <left> <right> [--json] [--markdown] [--exact-ws]`; GUI launch flag `wispseek-gui --diff <left> <right>`.
+- **10-Second Quick-Start Onboarding (`src/disks.rs`, `main.rs`)**:
+  - Empty-state primary Apple Blue pill `极速开始（桌面 + 文档 + 下载）` automatically resolves direct & OneDrive-redirected user folders and starts indexing in one click, alongside `自选目录 / 全盘...`.
+  - Demoted Settings local vector/Ollama panel to an optional advanced section (`高级 · 可选本地向量搜索（普通办公可忽略）`).
+- **Sidebar Smart Result Facet Chips (`src/bin/wispseek-gui/facets.rs`)**:
+  - Automatically summarizes Top-3 file extensions + Top-2 parent folders as clickable Apple rounded filter pills above search results (`hits >= 6` or facet active) without mutating query text.
+- **Preview In-Document Find Bar (`src/bin/wispseek-gui/preview_find.rs`)**:
+  - Dedicated `Ctrl+F` (inside preview) / `Ctrl+Shift+F` (global) / Mode Bar `页内查找` secondary search bar with live match counter (`current / total`), `Enter`/`Shift+Enter` navigation, and `Esc` close restoring global multi-color highlights.
+- **Open-Source Trust & Distribution Docs (`CODE_SIGNING.md`, `docs/DISTRIBUTION_GUIDE.md`)**:
+  - Added SignPath Foundation code-signing policy and step-by-step Winget / Scoop / SignPath distribution documentation.
+
+---
+
 ## [0.3.2] — 2026-12-24 (Apple HIG macOS Finder & Notes Workbench Redesign)
 
 ### Changed
