@@ -5,6 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.7] — 2026-12-26 (Code Identifier Recall, Watcher Pruning, Golden Baseline & Open-Source Benchmark)
+
+### Added
+- **`camelCase` / `PascalCase` / `Acronym` / `snake_case` Identifier Recall (`src/tokenizer.rs`, `src/query.rs`)**:
+  - Splits mixed-case code identifiers at case and acronym boundaries (`getUserProfile` → `get user profile`, `HTTPTimeoutMs` → `http timeout ms`, `OrderController` → `order controller`) while keeping the compound token intact and avoiding bloat on normal prose or `ISO27001`/`f001`.
+  - Uses backward-compatible query expansion (`("userprofile" OR "user profile")`) so existing index databases never require a forced rebuild and cross-convention queries (`UserProfile` ↔ `user_profile`, `HTTPTimeout` ↔ `HTTP_TIMEOUT_MS`) work immediately.
+- **Deterministic Golden Baseline Regression Suite (`tests/golden_baseline.rs`) & 3-OS Green CI (`.github/workflows/ci.yml`, `release.yml`)**:
+  - Added programmatic synthetic DOCX/WPS/XLSX/OFD/PDF/MD/TXT/Code corpus testing 22 fixed queries (Chinese phrase recall, pinyin, Traditional→Simplified, 4 anti-noise traps, code identifiers), incremental update idempotency, and rename/move/delete convergence.
+  - Added blocking CI verification gate before release builds; verified all-green across `ubuntu-latest`, `macos-latest`, and `windows-latest`.
+- **Open-Source Reproducible Benchmark (`benchmarks/run_benchmark.ps1`) & Multi-File Winget Manifest**:
+  - Published zero-dependency PowerShell benchmark script generating real multi-format documents and reporting honest live host RAM alongside Windows Search / AnyTXT if present.
+  - Added `winget validate`-verified multi-file Winget community manifests (`en-US` + `zh-CN`).
+
+### Fixed
+- **Watcher Event Coalescing, `mtime/size` Pruning & Deleted-Directory Cleanup (`src/watcher.rs`, `src/index.rs`)**:
+  - Added `(size, mtime, inode, fast_hash)` unchanged pruning inside `upsert_or_remove_path` to eliminate redundant Office/PDF re-extraction on spurious OS touch events.
+  - Filtered read-only `Access` events and transient Office/WPS lock & browser partial files (`~$*`, `~WRL*.tmp`, `*.tmp`, `*.crdownload`, `*.part`), added `max_coalesce` cap to prevent log-write starvation, and added immediate prefix cleanup when a watched directory is deleted or moved away.
+- **Credibility & License Alignment (`CODE_SIGNING.md`, `LICENSE-APACHE`, `LICENSE-MIT`, `README*.md`)**:
+  - Aligned GitHub SPDX license detection (`Apache-2.0` / `MIT OR Apache-2.0`), unified documentation claims with measured numbers (`~9 MB` private RAM), and explicitly documented unsigned SmartScreen guidance and Ed25519 verification.
+
+---
+
 ## [0.3.6] — 2026-12-25 (Engineering Floor Hardening: Persistent Worker Pool, 4-Lane Indexing, Instant Diff & Smooth Alt+Q)
 
 ### Added

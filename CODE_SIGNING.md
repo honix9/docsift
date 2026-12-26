@@ -17,7 +17,7 @@ Every official release (`v0.3.5+`) publishes both:
 
 ```powershell
 # Verify installer SHA-256 against SHA256SUMS.txt
-Get-FileHash .\WispSeek-Setup-0.3.6-x64-Full.exe -Algorithm SHA256
+Get-FileHash .\WispSeek-Setup-0.3.7-x64-Full.exe -Algorithm SHA256
 
 # Verify SHA256SUMS.txt against SHA256SUMS.txt.sig using WispSeek CLI
 wispseek sign --verify .\SHA256SUMS.txt .\SHA256SUMS.txt.sig

@@ -19,7 +19,7 @@
   <a href="THIRD_PARTY.md">第三方许可</a>
 </p>
 
-> **当前版本（`v0.3.6`）**：纯本地 Windows 原生桌面全文检索工作台 + 离线 CLI/MCP。基于真无冗余内容表 FTS5（`content='', contentless_delete=1`）、常驻隔离子进程池（`--extract-worker-batch`）、四通道分级优先建库、非阻塞异步检索、跨格式文档一键对比、中文整词去噪高亮以及 Ed25519 离线验签的国内镜像可选更新。
+> **当前版本（`v0.3.7`）**：纯本地 Windows 原生桌面全文检索工作台 + 离线 CLI/MCP。基于真无冗余内容表 FTS5（`content='', contentless_delete=1`）、常驻隔离子进程池（`--extract-worker-batch`）、四通道分级优先建库、非阻塞异步检索、跨格式文档一键对比、中文整词与代码标识符精准召回，以及 Ed25519 离线验签的国内镜像可选更新。
 
 ---
 
@@ -54,7 +54,7 @@
 
 ---
 
-## 版本选择（Windows，`v0.3.6`）
+## 版本选择（Windows，`v0.3.7`）
 
 | 版本 | 安装包 | 便携 zip | 说明 |
 |---|---:|---:|---|
@@ -85,7 +85,7 @@
 
 1. **运行前先核对校验值**（对照 Release 中的 `SHA256SUMS.txt` 与 Ed25519 签名 `SHA256SUMS.txt.sig`）：
    ```powershell
-   Get-FileHash .\WispSeek-Setup-0.3.6-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\WispSeek-Setup-0.3.7-x64-Full.exe -Algorithm SHA256
    ```
 2. **确认哈希一致后放行**：在 SmartScreen 弹窗点击 **更多信息** → **仍要运行**。
 3. **更放心的方式**：随时从源码自行编译：`cargo build --release`。
@@ -105,6 +105,7 @@ wispseek bench --files 100000
 开发机参考实测（Windows 11 x64，NVMe SSD，Release 构建）：
 - 合成文本（`wispseek bench --files 50000`）：首次写入 **5.55 s**（约 9,009 文件/秒），零变更复扫 **2.33 s**，千次查询 **P50 3.69 ms / P95 10.20 ms**。
 - 真实隔离 DOCX 批量建库（`v0.3.6` 常驻 Worker 池，100 份 `.docx`）：**0.07 s**（约 1,042 份/秒）。
+- 开源多格式黄金基准脚本（[`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1)，1,208 份真实 DOCX/WPS/XLSX/OFD/MD/代码文件）：冷建库 **0.24 s**（约 4,998 份/秒）、零变更复扫 **0.02 s**、索引库 **0.7 MB**、黄金集查询 **12/12 全过**。
 
 *说明：真实盘中若含大量扫描 PDF、大体积 Office 与图片 OCR，吞吐会低于纯文本合成语料；四通道调度会优先让文件名与常规文档先可检索。*
 

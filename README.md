@@ -19,7 +19,7 @@
   <a href="THIRD_PARTY.md">Third-Party Licenses</a>
 </p>
 
-> **Current Release (`v0.3.6`)**: Pure-local Windows desktop document search workbench + offline CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`), persistent isolated extraction workers (`--extract-worker-batch`), 4-lane priority indexing, non-blocking async search, cross-format document diff, Chinese whole-word boundary precision, and Ed25519-verified opt-in updates.
+> **Current Release (`v0.3.7`)**: Pure-local Windows desktop document search workbench + offline CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`), persistent isolated extraction workers (`--extract-worker-batch`), 4-lane priority indexing, non-blocking async search, cross-format document diff, Chinese whole-word boundary + code identifier precision, and Ed25519-verified opt-in updates.
 
 ---
 
@@ -54,7 +54,7 @@
 
 ---
 
-## Lite vs Full Edition (Windows, `v0.3.6`)
+## Lite vs Full Edition (Windows, `v0.3.7`)
 
 | Edition | Installer | Portable Zip | PDF Engine & Preview |
 |---|---:|---:|---|
@@ -85,7 +85,7 @@ WispSeek release binaries are **currently unsigned** (Authenticode certificate a
 
 1. **Verify integrity before running** against `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` from the release:
    ```powershell
-   Get-FileHash .\WispSeek-Setup-0.3.6-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\WispSeek-Setup-0.3.7-x64-Full.exe -Algorithm SHA256
    ```
 2. **Proceed in SmartScreen**: click **More info** → **Run anyway**.
 3. **Prefer building yourself?** Compile directly from source: `cargo build --release`.
@@ -105,6 +105,7 @@ wispseek bench --files 100000
 Reference run on Windows 11 x64 (NVMe SSD, Release build):
 - Synthetic text (`wispseek bench --files 50000`): initial index **5.55 s** (~9,009 files/s), 0-change rescan **2.33 s**, 1,000 queries **P50 3.69 ms / P95 10.20 ms**.
 - Real isolated DOCX batch (`v0.3.6` persistent worker pool, 100 `.docx` files): **0.07 s** (~1,042 docs/s).
+- Open-source multi-format golden benchmark ([`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1), 1,208 DOCX/WPS/XLSX/OFD/MD/Code files): cold index **0.24 s** (~4,998 docs/s), 0-change rescan **0.02 s**, DB **0.7 MB**, Golden queries **12/12 PASS**.
 
 *Note: Real-world mixed corpora containing heavy PDFs and OCR images will index slower than plain text; 4-lane scheduling ensures filenames and standard documents become searchable before slow OCR/large files finish.*
 
