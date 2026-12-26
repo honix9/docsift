@@ -400,10 +400,10 @@ mod tests {
         assert_eq!(s_prune.updated, 0, "unchanged file must not rewrite DB");
 
         // 2) Transient Office/WPS lock & temp files must be ignored completely.
-        assert!(is_transient_temp_path(Path::new("C:\\docs\\~$report.docx")));
-        assert!(is_transient_temp_path(Path::new("C:\\docs\\~WRL0001.tmp")));
-        assert!(is_transient_temp_path(Path::new("C:\\docs\\dl.crdownload")));
-        assert!(!is_transient_temp_path(Path::new("C:\\docs\\report.docx")));
+        assert!(is_transient_temp_path(&root.join("~$report.docx")));
+        assert!(is_transient_temp_path(&root.join("~WRL0001.tmp")));
+        assert!(is_transient_temp_path(&root.join("dl.crdownload")));
+        assert!(!is_transient_temp_path(&root.join("report.docx")));
 
         // 3) Deleting a directory removes nested indexed children immediately without full rescan.
         fs::remove_dir_all(&sub).expect("remove sub dir");
