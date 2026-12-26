@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{
+    Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+};
 
 use crate::errkind::{AppError, ErrorKind};
 use crate::index::{ScanStats, Store};
@@ -157,6 +159,27 @@ fn worker_exe_for_watcher() -> Option<PathBuf> {
     }
 }
 
+/// Returns `true` for read-only access events that can never alter indexable content.
+fn is_ignorable_event(event: &Event) -> bool {
+    matches!(event.kind, EventKind::Access(_))
+}
+
+/// Returns `true` for transient Office/WPS lock files and browser partial-download files
+/// created during atomic saves that would otherwise churn SQLite needlessly.
+fn is_transient_temp_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("~$") || lower.starts_with("~wrl") || lower.starts_with(".~lock.") {
+        return true;
+    }
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("tmp" | "crdownload" | "part" | "partial" | "download")
+    )
+}
+
 fn watch_loop(
     store: Arc<Mutex<Store>>,
     rx: mpsc::Receiver<notify::Result<Event>>,
@@ -165,9 +188,15 @@ fn watch_loop(
     config: WatchConfig,
 ) {
     let mut pending: HashSet<PathBuf> = HashSet::new();
+    let mut first_event_at: Option<Instant> = None;
     let mut last_event_at: Option<Instant> = None;
     let mut last_reconcile = Instant::now();
     let poll_slice = Duration::from_millis(50);
+    // Cap coalescing latency so continuous writes (e.g. an active log file) cannot starve flushing.
+    let max_coalesce = config
+        .debounce
+        .saturating_mul(6)
+        .max(Duration::from_secs(2));
 
     // Open a dedicated SQLite WAL writer connection for on-disk databases so watcher writes
     // and periodic reconciles NEVER block the GUI/API reader store mutex!
@@ -190,10 +219,22 @@ fn watch_loop(
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(poll_slice) {
             Ok(Ok(event)) => {
-                for path in event.paths {
-                    pending.insert(path);
+                if !is_ignorable_event(&event) {
+                    let mut accepted = false;
+                    for path in event.paths {
+                        if !is_transient_temp_path(&path) {
+                            pending.insert(path);
+                            accepted = true;
+                        }
+                    }
+                    if accepted {
+                        let now = Instant::now();
+                        if first_event_at.is_none() {
+                            first_event_at = Some(now);
+                        }
+                        last_event_at = Some(now);
+                    }
                 }
-                last_event_at = Some(Instant::now());
             }
             Ok(Err(_)) => {}
             Err(RecvTimeoutError::Timeout) => {}
@@ -207,9 +248,13 @@ fn watch_loop(
         let debounce_elapsed = last_event_at
             .map(|t| t.elapsed() >= config.debounce)
             .unwrap_or(false);
+        let max_wait_elapsed = first_event_at
+            .map(|t| t.elapsed() >= max_coalesce)
+            .unwrap_or(false);
 
-        if !pending.is_empty() && debounce_elapsed {
+        if !pending.is_empty() && (debounce_elapsed || max_wait_elapsed) {
             let batch: Vec<PathBuf> = pending.drain().collect();
+            first_event_at = None;
             last_event_at = None;
             if let Some(ref mut s) = bg_store {
                 let _ = apply_changed_paths(s, &batch);
@@ -253,7 +298,7 @@ pub fn apply_changed_paths(store: &mut Store, paths: &[PathBuf]) -> Result<ScanS
         .any(|r| is_drive_root(r));
 
     for path in paths {
-        if is_under_excluded_dir(path, store) {
+        if is_transient_temp_path(path) || is_under_excluded_dir(path, store) {
             continue;
         }
         // Directory renames/deletes can affect many children; trigger a targeted reconcile
@@ -330,6 +375,58 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         cond()
+    }
+
+    #[test]
+    fn coalescing_prunes_unchanged_files_filters_temps_and_cleans_deleted_dirs() {
+        let root = make_temp_dir("coalesce-prune");
+        let db_dir = make_temp_dir("coalesce-prune-db");
+        let sub = root.join("sub_folder");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+
+        let f_keep = root.join("report.txt");
+        let f_nested = sub.join("nested_alpha.txt");
+        fs::write(&f_keep, "unchanged_stable_token_2026").expect("write keep");
+        fs::write(&f_nested, "nested_ghost_cleanup_token").expect("write nested");
+
+        let mut store = Store::open(db_dir.join("watch.db")).expect("open");
+        store.add_root(&root).expect("add root");
+        store.scan().expect("initial scan");
+
+        // 1) Duplicate events for an unchanged file must be pruned via (size, mtime, inode).
+        let s_prune =
+            apply_changed_paths(&mut store, std::slice::from_ref(&f_keep)).expect("prune");
+        assert_eq!(s_prune.skipped, 1, "unchanged file should be skipped");
+        assert_eq!(s_prune.updated, 0, "unchanged file must not rewrite DB");
+
+        // 2) Transient Office/WPS lock & temp files must be ignored completely.
+        assert!(is_transient_temp_path(Path::new("C:\\docs\\~$report.docx")));
+        assert!(is_transient_temp_path(Path::new("C:\\docs\\~WRL0001.tmp")));
+        assert!(is_transient_temp_path(Path::new("C:\\docs\\dl.crdownload")));
+        assert!(!is_transient_temp_path(Path::new("C:\\docs\\report.docx")));
+
+        // 3) Deleting a directory removes nested indexed children immediately without full rescan.
+        fs::remove_dir_all(&sub).expect("remove sub dir");
+        let s_dir =
+            apply_changed_paths(&mut store, std::slice::from_ref(&sub)).expect("remove dir prefix");
+        assert_eq!(s_dir.removed, 1, "nested file should be removed");
+        assert_eq!(
+            store
+                .search("nested_ghost_cleanup_token", 5, 0)
+                .expect("q")
+                .total,
+            0
+        );
+        assert_eq!(
+            store
+                .search("unchanged_stable_token_2026", 5, 0)
+                .expect("q")
+                .total,
+            1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&db_dir);
     }
 
     #[test]

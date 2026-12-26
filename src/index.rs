@@ -1842,25 +1842,75 @@ impl Store {
         }
     }
 
+    /// Removes all tracked files nested strictly inside a vanished/renamed directory path.
+    fn delete_files_under_dir(&mut self, dir: &Path) -> Result<usize, AppError> {
+        let mut prefix = normalize_path(dir).to_string_lossy().into_owned();
+        while prefix.ends_with('\\') || prefix.ends_with('/') {
+            prefix.pop();
+        }
+        if prefix.is_empty() {
+            return Ok(0);
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let like_escaped = format!("{prefix}{sep}")
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{like_escaped}%");
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM files WHERE path LIKE ?1 ESCAPE '\\'")
+            .map_err(|err| {
+                AppError::with_source(ErrorKind::Internal, "query dir prefix rows", err)
+            })?;
+        let ids: Vec<i64> = stmt
+            .query_map([&pattern], |row| row.get(0))
+            .map_err(|err| AppError::with_source(ErrorKind::Internal, "map dir prefix rows", err))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        if ids.is_empty() {
+            Ok(0)
+        } else {
+            self.delete_file_ids(&ids)
+        }
+    }
+
     /// Incrementally indexes or updates a single file path on disk, or removes it if vanished.
     pub fn upsert_or_remove_path(&mut self, path: impl AsRef<Path>) -> Result<ScanStats, AppError> {
         let abs = normalize_path(path.as_ref());
         let path_str = abs.to_string_lossy().into_owned();
         let mut stats = ScanStats::default();
 
-        let existing_id: Option<i64> = self
+        let existing_row: Option<(i64, i64, f64, i64, Option<String>, i64)> = self
             .conn
-            .query_row("SELECT id FROM files WHERE path = ?1", [&path_str], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT id, size, mtime, inode, fast_hash, status FROM files WHERE path = ?1",
+                [&path_str],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
             .optional()
             .map_err(|err| AppError::with_source(ErrorKind::Internal, "lookup file row", err))?;
+
+        let existing_id = existing_row.as_ref().map(|r| r.0);
 
         let meta = match fs::symlink_metadata(&abs) {
             Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
             Ok(_) | Err(_) => {
                 if let Some(id) = existing_id {
                     stats.removed = self.delete_file_ids(&[id])?;
+                } else {
+                    // Handle deleted or moved-away directories without waiting for a full reconcile.
+                    stats.removed = self.delete_files_under_dir(&abs)?;
                 }
                 return Ok(stats);
             }
@@ -1901,6 +1951,36 @@ impl Store {
             is_cloud: crate::scanner::is_cloud_placeholder_meta(&meta),
         };
         stats.seen = 1;
+
+        // Prune unchanged files before spawning any subprocess or writing SQLite.
+        if let Some((_, prev_size, prev_mtime, prev_inode, ref prev_hash, prev_status)) =
+            existing_row
+        {
+            if (prev_status == STATUS_OK || prev_status == STATUS_SKIPPED)
+                && prev_size == scanned.size as i64
+                && (prev_mtime - scanned.mtime).abs() < 1e-6
+                && prev_inode == scanned.inode as i64
+            {
+                let routed = route_extractor(&scanned.path);
+                let is_tiny_image = matches!(routed, Some(ExtractorKind::Image))
+                    && scanned.size < self.min_image_bytes;
+                let needs_body = !scanned.is_cloud
+                    && !is_tiny_image
+                    && routed.is_some_and(|k| self.enabled_formats.allows(k));
+                let hash_unchanged = if needs_body
+                    && self.fast_hash_enabled
+                    && scanned.size >= FAST_HASH_THRESHOLD_BYTES
+                {
+                    compute_fast_hash(&scanned.path) == *prev_hash
+                } else {
+                    true
+                };
+                if hash_unchanged {
+                    stats.skipped = 1;
+                    return Ok(stats);
+                }
+            }
+        }
 
         let opts = PrepareOptions {
             max_bytes: self.max_bytes,

@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+PackageIdentifier: WispSeek.WispSeek
+PackageVersion: 0.3.6
+PackageLocale: zh-CN
+Publisher: WispSeek Open Source
+PublisherUrl: https://github.com/honix9/wispseek
+PublisherSupportUrl: https://github.com/honix9/wispseek/issues
+PrivacyUrl: https://github.com/honix9/wispseek/blob/main/CODE_SIGNING.md
+PackageName: WispSeek
+PackageUrl: https://github.com/honix9/wispseek
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/honix9/wispseek/blob/main/LICENSE-APACHE
+ShortDescription: 轻量、纯本地的 Windows 全文文档搜索引擎（实测私有内存约 9 MB，Rust + 原生 Win32）
+Description: >-
+  WispSeek 是一款基于 Rust 与原生 Win32/GDI+ 构建的纯本地 Windows 全文文档搜索引擎（实测私有内存约 9 MB）。
+  支持 Office、WPS、OFD、PDF（内置 PDFium 与系统 OCR）、电子书、压缩包、邮件、SQLite、Notebook 与源码检索，
+  内置跨格式文档一键对比与零云端遥测安全设计。
+Tags:
+  - full-text-search
+  - document-search
+  - desktop-search
+  - rust
+  - offline
+ReleaseNotesUrl: https://github.com/honix9/wispseek/releases/tag/v0.3.6
+ManifestType: locale
+ManifestVersion: 1.6.0

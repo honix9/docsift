@@ -629,6 +629,59 @@ pub fn is_cjk(ch: char) -> bool {
     )
 }
 
+/// Splits a mixed-case Western identifier into lowercase sub-words at camelCase, PascalCase,
+/// acronym (`HTTPTimeout` -> `["http", "timeout"]`), and digit-to-uppercase (`v2Api` -> `["v2", "api"]`)
+/// boundaries. Returns `None` when the token has no internal case transition (zero bloat for normal prose).
+pub fn split_camel_identifier(raw: &str) -> Option<Vec<String>> {
+    if raw.len() < 3 {
+        return None;
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() < 3 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let curr = chars[i];
+        let next = chars.get(i + 1).copied();
+
+        let is_split = ((prev.is_lowercase() || prev.is_ascii_digit()) && curr.is_uppercase())
+            || (prev.is_uppercase()
+                && curr.is_uppercase()
+                && next.is_some_and(|n| n.is_lowercase()));
+
+        if is_split {
+            let seg: String = chars[start..i]
+                .iter()
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+            start = i;
+        }
+    }
+
+    if start == 0 {
+        return None;
+    }
+    let tail: String = chars[start..]
+        .iter()
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    if parts.len() >= 2 {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
 /// Splits `text` into NFKC-normalized searchable tokens (lowercased Western words + CJK bigrams).
 pub fn tokenize(text: &str) -> Vec<String> {
     if text.is_empty() {
@@ -733,9 +786,13 @@ pub fn fts_tokens(text: &str) -> String {
             *prev_ended_cjk = true;
             *saw_sep = false;
         } else {
+            let raw_word: String = buf.iter().collect();
             let word: String = buf.iter().flat_map(|c| c.to_lowercase()).collect();
             if !word.is_empty() {
                 out.push(word);
+                if let Some(parts) = split_camel_identifier(&raw_word) {
+                    out.extend(parts);
+                }
                 *prev_ended_cjk = false;
                 *saw_sep = false;
             }
@@ -1044,6 +1101,42 @@ mod tests {
         assert!(toks.contains("caiwubaobiao"), "got: {toks}");
         assert!(toks.contains("cwbb"), "got: {toks}");
         assert!(toks.contains("xlsx"));
+    }
+
+    #[test]
+    fn splits_camel_pascal_acronym_and_snake_identifiers() {
+        assert_eq!(
+            split_camel_identifier("getUserProfile"),
+            Some(vec!["get".into(), "user".into(), "profile".into()])
+        );
+        assert_eq!(
+            split_camel_identifier("HTTPTimeoutMs"),
+            Some(vec!["http".into(), "timeout".into(), "ms".into()])
+        );
+        assert_eq!(
+            split_camel_identifier("parseInvoicePDF"),
+            Some(vec!["parse".into(), "invoice".into(), "pdf".into()])
+        );
+        assert_eq!(
+            split_camel_identifier("v2ApiClient"),
+            Some(vec!["v2".into(), "api".into(), "client".into()])
+        );
+        // Normal prose, ALL_CAPS+digits, and lowercase+digits must NOT bloat the index.
+        assert_eq!(split_camel_identifier("Hello"), None);
+        assert_eq!(split_camel_identifier("ISO27001"), None);
+        assert_eq!(split_camel_identifier("f001"), None);
+        assert_eq!(split_camel_identifier("README"), None);
+
+        // fts_tokens emits compound + split parts for camelCase, and splits snake_case on `_`.
+        assert_eq!(
+            fts_tokens("getUserProfile sync_ledger_records HTTPTimeoutMs"),
+            "getuserprofile get user profile sync ledger records httptimeoutms http timeout ms"
+        );
+        // filename_fts_tokens inherits camelCase splitting so `Controller` matches `OrderController.ts`.
+        let fname = filename_fts_tokens("OrderController.ts");
+        assert!(fname.contains("ordercontroller"), "got: {fname}");
+        assert!(fname.contains("order"), "got: {fname}");
+        assert!(fname.contains("controller"), "got: {fname}");
     }
 
     #[test]

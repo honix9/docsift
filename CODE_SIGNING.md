@@ -27,6 +27,13 @@ wispseek sign --verify .\SHA256SUMS.txt .\SHA256SUMS.txt.sig
 - **Maintainers**: Repository owners of [`honix9/wispseek`](https://github.com/honix9/wispseek) who review changes and publish tagged releases from `main`.
 - **Signing Key Hygiene**: The Ed25519 release private key is stored offline outside the repository; future Authenticode signing (once approved) will only sign tagged builds produced by reproducible CI pipelines.
 
+## SignPath Foundation Application Readiness (Non-Blocking)
+Checklist aligned with the [SignPath Open Source requirements](https://signpath.org/open-source):
+- [x] Public repository with OSI-approved license (`MIT OR Apache-2.0`, GitHub SPDX verified).
+- [x] Public signing & privacy policy published in [`CODE_SIGNING.md`](CODE_SIGNING.md).
+- [x] Reproducible 3-OS GitHub Actions CI (`ci.yml`) and gated release pipeline (`release.yml`).
+- [ ] Submit application form at `https://signpath.org/open-source` (pending approval — does not block releases).
+
 ## Privacy Policy
 WispSeek is a **100% local, offline-first desktop document search engine**:
 - **Zero Telemetry**: WispSeek does not collect, store, or transmit analytics, crash dumps, search queries, document contents, or hardware identifiers.

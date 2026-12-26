@@ -541,7 +541,21 @@ fn render_positive(node: &AstNode) -> Result<Option<String>, QueryError> {
                 ""
             };
             if toks.len() == 1 {
-                Ok(Some(format!("\"{}\"{suffix}", escape_fts_token(&toks[0]))))
+                let exact = format!("\"{}\"{suffix}", escape_fts_token(&toks[0]));
+                // If the user typed a camelCase/PascalCase/Acronym identifier (e.g. `UserProfile`
+                // or `HTTPTimeout`), match BOTH the exact compound token (100% backward-compatible
+                // with pre-split DBs + boosts exact matches in BM25) AND the split phrase (recalls
+                // `getUserProfile`, `HTTP_TIMEOUT_MS`, `HTTPTimeoutMs`, etc.).
+                if let Some(parts) = crate::tokenizer::split_camel_identifier(raw) {
+                    let joined = parts
+                        .iter()
+                        .map(|t| escape_fts_token(t))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    Ok(Some(format!("({exact} OR \"{joined}\"{suffix})")))
+                } else {
+                    Ok(Some(exact))
+                }
             } else {
                 let joined = toks
                     .iter()
@@ -694,6 +708,23 @@ mod tests {
         let grouped = compile_query("!(alpha | beta)").expect("negated or");
         assert_eq!(grouped.positive, None);
         assert_eq!(grouped.negatives, vec!["(\"alpha\" OR \"beta\")"]);
+    }
+
+    #[test]
+    fn compiles_camel_case_with_backward_compatible_or_expansion() {
+        let q1 = compile_query("UserProfile").expect("camel");
+        assert_eq!(
+            q1.positive.as_deref(),
+            Some("(\"userprofile\" OR \"user profile\")")
+        );
+        let q2 = compile_query("HTTPTimeout*").expect("acronym prefix");
+        assert_eq!(
+            q2.positive.as_deref(),
+            Some("(\"httptimeout\"* OR \"http timeout\"*)")
+        );
+        // Plain lowercase/UPPERCASE words stay simple single tokens.
+        let q3 = compile_query("ISO27001").expect("plain");
+        assert_eq!(q3.positive.as_deref(), Some("\"iso27001\""));
     }
 
     #[test]

@@ -431,6 +431,42 @@ fn golden_01_cjk_phrase_recall_and_precision_baseline() {
             must_include: &["OrderController.ts"],
             must_exclude: &[],
         },
+        // Step 3.1: camelCase / PascalCase / snake_case / cross-convention code identifier recall
+        GoldenCase {
+            query: "UserProfile",
+            must_include: &["OrderController.ts"],
+            must_exclude: &[],
+        },
+        GoldenCase {
+            query: "InvoicePdf",
+            must_include: &["OrderController.ts"],
+            must_exclude: &[],
+        },
+        GoldenCase {
+            query: "Controller",
+            must_include: &["OrderController.ts"],
+            must_exclude: &[],
+        },
+        GoldenCase {
+            query: "ledger",
+            must_include: &["user_service.rs"],
+            must_exclude: &[],
+        },
+        GoldenCase {
+            query: "Timeout",
+            must_include: &["user_service.rs"],
+            must_exclude: &[],
+        },
+        GoldenCase {
+            query: "HTTPTimeout",
+            must_include: &["user_service.rs"],
+            must_exclude: &[],
+        },
+        GoldenCase {
+            query: "user_profile",
+            must_include: &["OrderController.ts"],
+            must_exclude: &[],
+        },
     ];
 
     let q_start = Instant::now();
