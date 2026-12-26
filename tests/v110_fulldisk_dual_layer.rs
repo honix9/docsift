@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wispseek::disks::{expand_safe_watch_targets, list_local_drives};
+use wispseek::disks::expand_safe_watch_targets;
+#[cfg(windows)]
+use wispseek::disks::list_local_drives;
 use wispseek::index::Store;
 use wispseek::scanner::ScanConfig;
 
