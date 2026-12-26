@@ -1,6 +1,6 @@
 {
     "version": "0.3.6",
-    "description": "Lightweight, low-memory, pure-local full-text document search engine (Rust + native Win32 GUI)",
+    "description": "Lightweight, local-only full-text document search for Windows (~9 MB private RAM, Rust + native Win32 GUI)",
     "homepage": "https://github.com/honix9/wispseek",
     "license": "MIT OR Apache-2.0",
     "architecture": {

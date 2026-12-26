@@ -7,11 +7,11 @@ PublisherUrl: https://github.com/honix9/wispseek
 PackageName: WispSeek
 PackageUrl: https://github.com/honix9/wispseek
 License: MIT OR Apache-2.0
-ShortDescription: Lightweight, low-memory, pure-local full-text document search engine (Rust + native Win32 GUI)
+ShortDescription: Lightweight, local-only full-text document search for Windows (~9 MB private RAM, Rust + Win32)
 Description: >-
   WispSeek indexes and searches Office, WPS, OFD, PDF (including scanned OCR and optional PDFium),
-  ebooks, archives, email, SQLite, Jupyter notebooks, and source code locally with <5 MB resident RAM,
-  zero cloud telemetry, and disk-friendly whitelist roots.
+  ebooks, archives, email, SQLite, Jupyter notebooks, and source code locally with ~9 MB measured
+  private RAM, cross-format document diff, zero cloud telemetry, and disk-friendly whitelist roots.
 Tags:
   - full-text-search
   - document-search
