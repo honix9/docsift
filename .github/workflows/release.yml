@@ -7,8 +7,31 @@ on:
   workflow_dispatch:
 
 jobs:
+  verify:
+    name: CI Gate (fmt + clippy + golden + tests)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Golden baseline & full test suite
+        run: cargo test
+
   build-release:
+    needs: verify
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -17,7 +40,7 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: wispseek-linux-x64.tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact: wispseek-macos-arm64.tar.gz
     runs-on: ${{ matrix.os }}
