@@ -6,6 +6,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   verify:
     name: CI Gate (fmt + clippy + golden + tests)
@@ -89,3 +92,32 @@ jobs:
             wispseek-windows-x64-full-pdfium.zip
             wispseek-windows-x64-full-pdfium.zip.sha256
           if-no-files-found: ignore
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          NOTES_FILE="RELEASE_NOTES_${TAG}.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          elif [ -f "$NOTES_FILE" ]; then
+            gh release create "$TAG" release-assets/* --title "WispSeek ${TAG}" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" release-assets/* --title "WispSeek ${TAG}" --generate-notes
+          fi
